@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-01T11:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-02T03:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -6480,13 +6480,11 @@ function MasterEditor({ tableKey, user }) {
   const openGenericExportPreview = async(format)=>{
     setExportPreviewLoading(true);
     try{
+      const orExpr = search.trim() ? await masterSearchOr(tableKey, tableDef, search) : "";
+      if(search.trim() && !orExpr){ setExportPreview({ rows:[], format, title:tableDef.label, filenameBase:tableKey, columns:tableDef.columns }); return; }
       const data = await fetchPagedRows(()=>{
         let q = sb.from(tableKey).select("*");
-        if(search.trim()){
-          const s = search.trim();
-          const textCols = tableDef.columns.filter(c=>!NUMERIC_COLS.has(c));
-          if(textCols.length) q = q.or(textCols.map(c=>c+".ilike.%"+s+"%").join(","));
-        }
+        if(orExpr) q = q.or(orExpr);   // 2026-12-02T03:00:00Z: text columns only
         return q.order("id",{ascending:true});
       });
       setExportPreview({ rows:data||[], format, title:tableDef.label, filenameBase:tableKey, columns:tableDef.columns });
@@ -6720,12 +6718,11 @@ function MasterEditor({ tableKey, user }) {
         if(err) throw err; setRows(data||[]); setMrAllRatesTotal(count||0);
       } else {
         if(search.trim() && tableKey!=="employee_tbl"){
-          const s = search.trim();
-          const textCols = tableDef.columns.filter(c=>!NUMERIC_COLS.has(c));
-          if(!textCols.length){ setRows([]); }
+          const orExpr = await masterSearchOr(tableKey, tableDef, search);   // 2026-12-02T03:00:00Z: text columns only (boolean build)
+          if(!orExpr){ setRows([]); }
           else {
             const { data, error:err } = await sb.from(tableKey).select("*")
-              .or(textCols.map(c=>c+".ilike.%"+s+"%").join(","))
+              .or(orExpr)
               .order("id",{ascending:true}).limit(200);
             if(err) throw err; setRows(data||[]);
           }
@@ -8079,6 +8076,33 @@ function plKey(r){ return (r.model_code||"")+"|"+(r.vendor||""); } // one price 
 // whatever .limit() says, so an export silently stopped at 1,000. Page
 // through instead. make() must return a fresh, fully filtered and ordered
 // query each time.
+
+// ===================== 2026-12-02T03:00:00Z: MASTER SEARCH — TEXT COLUMNS ONLY (boolean build) =====================
+// The master screens' Search box sent "col.ilike.%word%" for every column, including
+// tick-box (boolean) and number columns, so Postgres refused with
+// "operator does not exist: boolean ~~* unknown" (Setup > Material shapes, and any master with a tick-box).
+// Now: only text columns are searched; tick-box columns answer yes / no / ticked / true / false.
+const MASTER_NONTEXT_HINT = /^(is_|has_)|^(sort_order|line_no|davit_id|gst_rate|due_days|stale_days|amber_open|red_open|approval_wait_days|validated|active)$|_(kg|mm|mpa|kn|days|qty|count)$/;
+const _masterTextColsCache = {};
+async function masterSearchOr(tableKey, tableDef, word){
+  const s = String(word||"").trim().replace(/[%,()]/g," ").trim();
+  if(!s) return "";
+  const bools = new Set(tableDef.boolCols||[]);
+  let cols = _masterTextColsCache[tableKey];
+  if(!cols){
+    cols = (tableDef.columns||[]).filter(c=>!NUMERIC_COLS.has(c) && !bools.has(c) && !MASTER_NONTEXT_HINT.test(c));
+    try{   // one small look at real rows: drop any column that holds numbers or true/false
+      const { data } = await sb.from(tableKey).select(cols.join(",")||"*").limit(25);
+      (data||[]).forEach(r=>{ cols = cols.filter(c=>r[c]==null || typeof r[c]==="string"); });
+    }catch(e){}
+    _masterTextColsCache[tableKey] = cols;
+  }
+  const parts = cols.map(c=>c+".ilike.%"+s+"%");
+  const w = s.toLowerCase();
+  const yes = ["yes","y","true","ticked","tick","on"].includes(w), no = ["no","n","false","unticked","off"].includes(w);
+  if(yes||no) [...bools].filter(c=>(tableDef.columns||[]).includes(c)).forEach(c=>parts.push(c+".is."+(yes?"true":"false")));
+  return parts.join(",");
+}
 async function fetchPagedRows(make, cap){
   const nk = noidKey(make); const out=[]; const step=1000; const max=cap||100000; let tie=!NOID.has(nk);   // 185d · 2026-11-26T10:00:00Z: no-id tables remembered
   for(let from=0; from<max; from+=step){
@@ -38172,6 +38196,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"2 Dec 2026", summary:"Built on 2026-12-02T03:00:00Z, on top of 2026-12-01T11:00:00Z. No SQL. BOOLEAN BUILD \u2014 master screens' Search box: Setup \u203a Material shapes (and every other master with a tick-box or number column: Approvals, Document Categories, Hand-over Reasons, Register Tabs, Sales Regions, Contacts, Task types\u2026) failed with \"operator does not exist: boolean ~~* unknown\" because the search tried a text match on tick-box columns. Now only text columns are searched; typing yes / no (or ticked / unticked) finds rows by their tick-boxes. Same fix in the Export preview of a searched master." },
   { date:"1 Dec 2026", summary:"Built on 2026-12-01T11:00:00Z, on top of 2026-12-01T10:00:00Z. NEEDS SQL (both companies): structure_route_doc_req_2026-12-01.sql (and structure_company_config_2026-12-01.sql if not yet run). ROUTE CARDS FROM THE APPROVED DOCUMENTS (Production \u203a Route cards \u203a a contract): a \ud83d\udcda From the documents panel. The QC post enters what the approved ITP asks for (document, revision, Code 1 / 2, each test H / W / R); the Technical Head / Document Controller enter the GAD facts (hydrotest pressure, holding time, drain and PDT per Sl No). The app also reads the OA datasheet (RT, UT, LPT, PMI, IGC, design / test pressure, drain, PDT). It proposes the route-card changes per Sl No: hold rows to add (LPT, RT, UT, PMI, IGC, ferrite, hardness, surface preparation, name plate check), drain rows to switch off, PDT tapping to add, and the hydrotest row with its pressure (from the GAD, else the datasheet test pressure, else 1.5 \u00d7 design). Every change needs the Production Manager post; QC rows also the QC post; an NDE the OA asks for but the ITP doesn\u2019t list is a conflict for the QC post AND the Technical Head. A change goes on the card when all have confirmed (a Super Admin confirms for all); Leave out keeps the reason and comes back only with a new ITP / GAD revision. Rows already on the card are not proposed again. The master template is never changed; each changed row carries its source. Saving the ITP / GAD facts rings a bell to the posts." },
   { date:"1 Dec 2026", summary:"Built on 2026-12-01T10:00:00Z, on top of 2026-12-01T09:00:00Z. NEEDS SQL (both companies): structure_company_config_2026-12-01.sql. COMPANY CONFIGURATION (Admin \u203a Company configuration, Super Admins): nothing fixed in the app \u2014 addresses, bank accounts, seals and extra statutory facts are lists; a Documents \u00d7 questions grid (18 documents, 9 questions) where each document is answered (letterhead address, ship-from, bank INR / foreign, seal, second seal, signed by post, short-sign boxes, signature on drafts); unanswered = red, the document still prints without that item; + Question and + Document; every answer logged; bank account name checked against the legal name; seals uploaded with a light photo background cleared. MY SIGNATURE (top right): every employee keys in a specimen signature and a short sign (draw or upload); asked once at the first log-in after this build, before anything else \u2014 workers are excused. PDFs: seal and the approver\u2019s signature print behind the signatory text on Quote, PO, PO covering letter, Invoice, PI, DC, shipping-details letter, balance confirmation and HR letters; short signs on DC (QC) and packing slip (Stores, QC); never on a draft unless answered yes. New invoices / PIs take the answered bank account." },
   { date:"1 Dec 2026", summary:"Built on 2026-12-01T09:00:00Z, on top of 2026-12-01T08:00:00Z. NEEDS SQL (both companies): structure_trim_refs_2026-12-01.sql. ORDERS BY STAGE: documents now follow the order at every stage \u2014 Insights has a \ud83d\udcc4 Documents section (pending with whom, unassigned, with the client; done collapsed) at every stage after the document stages, and a pending document counts in Pending with / Unassigned; new column Docs pending (\ud83d\udcc4 with us, \u26a0 unassigned, \u21c4 with the client). A card whose contract reference had a stray space no longer drops off its order (the database now trims contract references on every save)." },
