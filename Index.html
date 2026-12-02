@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-02T07:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-02T08:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -17725,7 +17725,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     sb.from("employee_tbl").select("employee_name,designation").neq("status","Inactive").order("employee_name")
       .then(({data})=>setActiveSignatoryEmployees((data||[]).filter(e=>e.employee_name)));
   },[]);
-  const [refFilter,setRefFilter]=useState(""); useEffect(()=>{ if(mode!=="contract"){ const v = refFilter||null; if(window.__curQuoteRef!==v){ window.__curQuoteRef = v; window.dispatchEvent(new Event("flo-curquote")); } } },[refFilter, mode]); const [slNoFilter,setSlNoFilter]=useState(""); const [descSearch,setDescSearch]=useState(""); const [openRef,setOpenRef]=useState(null);
+  const [refFilter,setRefFilter]=useState(""); const qtGuardR = useRef(null); const qtTgtOk = useRef(""); useEffect(()=>{ if(mode!=="contract"){ const v = refFilter||null; if(window.__curQuoteRef!==v){ window.__curQuoteRef = v; window.dispatchEvent(new Event("flo-curquote")); } } },[refFilter, mode]); const [slNoFilter,setSlNoFilter]=useState(""); const [descSearch,setDescSearch]=useState(""); const [openRef,setOpenRef]=useState(null);
   // Value snapshot trigger (30 Aug) — fires when refFilter changes away
   // from a given quote/contract (switching to another one within this
   // same screen) and on final unmount (navigating away entirely). The
@@ -17831,21 +17831,32 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     if(!data){ alert("Order Acceptance "+cn+" was not found."); return; }
     if(onOpenContract) onOpenContract(data);
   };
+  // 2026-12-02T08:00:00Z: Quote tabs — opening another quote while a tab is red asks first (Stay here / Stay and save / Open without saving)
+  const qtGo = (target, go, onStay, what)=>{
+    const G = qtGuardR.current;
+    if(!G || !target || target===refFilter || !G.dirty()){ go(); return; }
+    if(window.__qtGuardBusy) return;
+    G.ask(what || ("quote "+target)).then(ok=>{ if(ok) go(); else if(onStay) onStay(); });
+  };
+  const qtBackToOpen = ()=> setRefSearchDisplay(refFilter ? ((refOptionsList.find(o=>o.rn===refFilter)||{}).label || refFilter) : "");
   const handleRefSearchChange = (val)=>{
     setRefSearchDisplay(val);
     const hit = refOptionsList.find(o=>o.label===val) || (val.length>=6 ? refOptionsList.find(o=>hFold(o.rn).toUpperCase()===hFold(val).toUpperCase()) : null);   // 184b: with or without the H
     if(hit){
       const target = latestRefForBase(hit.rn);
-      setRefFilter(target); setSlNoFilter("");
-      const pool = refs.filter(r=>r.reference_number===target);
-      if(pool.length>0){ const slNo1 = pool.find(r=>r.item_sl_no===1) || pool[0]; openEstimate(slNo1); }
+      qtGo(target, ()=>{
+        setRefFilter(target); setSlNoFilter("");
+        const pool = refs.filter(r=>r.reference_number===target);
+        if(pool.length>0){ const slNo1 = pool.find(r=>r.item_sl_no===1) || pool[0]; openEstimate(slNo1); }
+      }, qtBackToOpen);
     }
   };
   const handleRefSearchBlur = async(e)=>{
     const val = refSearchDisplay.trim();
+    if(window.__qtGuardBusy) return;   // 2026-12-02T08:00:00Z: the "Not saved yet" question is open
     if(!val){ setRefSearchDisplay(e.target.dataset.prevVal||""); return; }
     const hit = refOptionsList.find(o=>o.label===val || o.rn===val) || refOptionsList.find(o=>hFold(o.rn).toUpperCase()===hFold(val).toUpperCase());   // 184b
-    if(hit){ const target=latestRefForBase(hit.rn); setRefFilter(target); setSlNoFilter(""); setRefSearchDisplay(hit.label); return; }
+    if(hit){ const target=latestRefForBase(hit.rn); qtGo(target, ()=>{ setRefFilter(target); setSlNoFilter(""); setRefSearchDisplay(hit.label); }, qtBackToOpen); return; }
     // Also allow typing just the client name portion to narrow, without
     // triggering the "doesn't exist" prompt on every partial keystroke —
     // only prompt when it looks like a specific quote number was intended.
@@ -17858,6 +17869,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     if(found){
       const rows = await fetchRefRows(found);
       const target = rows.length ? found : null;
+      if(target && qtGuardR.current && qtGuardR.current.dirty() && target!==refFilter && !(await qtGuardR.current.ask("quote "+target))){ qtBackToOpen(); return; }
       if(target){ setRefFilter(target); setSlNoFilter(""); setRefSearchDisplay(target); const slNo1 = rows.find(r=>r.item_sl_no===1) || rows[0]; openEstimate(slNo1);
         alert("Quote "+target+" is in the database — it is opened for you.\n\nIt was not in the list on this screen. Nothing new was created."); return; }
     }
@@ -18996,6 +19008,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     }catch(e){ console.error("Draft quote check failed", e); return null; }
   };
   const handleMakeNewQuoteClick = async()=>{
+    if(qtGuardR.current && qtGuardR.current.dirty() && !(await qtGuardR.current.ask("a new quote"))) return;   // 2026-12-02T08:00:00Z
     const stale = await checkStaleOA();
     if(stale){ setStaleBlock(stale); setStaleWhy(""); return; }
     const staleDrafts = await checkStaleDrafts();
@@ -19033,6 +19046,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     setShowAddNewModal(false);
     setRefSearchDisplay(addNewMsg.label);
     const target = latestRefForBase(addNewMsg.rn);
+    if(qtGuardR.current && qtGuardR.current.dirty() && target!==refFilter){ qtGo(target, ()=>{ setRefFilter(target); setSlNoFilter(""); const pool = refs.filter(r=>r.reference_number===target); if(pool.length>0){ const slNo1 = pool.find(r=>r.item_sl_no===1) || pool[0]; openEstimate(slNo1); } }, qtBackToOpen); return; }
     setRefFilter(target); setSlNoFilter("");
     const pool = refs.filter(r=>r.reference_number===target);
     if(pool.length>0){ const slNo1 = pool.find(r=>r.item_sl_no===1) || pool[0]; openEstimate(slNo1); }
@@ -21144,8 +21158,15 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     const match = refs.find(r=>r.reference_number===openTarget.reference_number && (openTarget.item_sl_no==null || r.item_sl_no===openTarget.item_sl_no));
     const targetKey = openTarget.reference_number+"||"+openTarget.item_sl_no;
     if(match){
-      setShowEntryGate(false); setRefFilter(match.reference_number); setSlNoFilter(""); openEstimate(match);
-      if(openTarget.openDatasheet) setPendingOpenDatasheet(true);
+      const tgt0 = openTarget;
+      const doOpen = ()=>{ setShowEntryGate(false); setRefFilter(match.reference_number); setSlNoFilter(""); openEstimate(match);
+        if(tgt0.openDatasheet) setPendingOpenDatasheet(true); };
+      // 2026-12-02T08:00:00Z: a different quote while a Quote tab is red — ask first
+      if(refFilter && match.reference_number!==refFilter && qtGuardR.current && qtGuardR.current.dirty() && qtTgtOk.current!==targetKey){
+        if(window.__qtGuardBusy) return;
+        qtGuardR.current.ask("quote "+match.reference_number).then(ok=>{ if(ok){ qtTgtOk.current = targetKey; doOpen(); } if(onConsumedTarget) onConsumedTarget(); });
+        return; }
+      doOpen();
       if(onConsumedTarget) onConsumedTarget();
     } else if(retriedTargetKey!==targetKey){
       // Not found in the current refs snapshot yet — could be a brand-new
@@ -24400,6 +24421,24 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     setShowExtraPrice(false); setShowInternalNotes(false); setShowGlobalTestPicker(false); setHeaderEditOpen(false);
     setQtDirty({}); setQtNew(false); try{ if(typeof svClear==="function" && names.length) svClear(); }catch(e){}
   };
+  // 2026-12-02T08:00:00Z: opening another quote (Quote# box, header search, New quote, All quotes) while a tab is red
+  qtGuardR.current = {
+    dirty: ()=> qtOn && QT_TABS.some(t=>qtDirty[t.k]),
+    ask: async(what)=>{
+      const names = QT_TABS.filter(t=>qtDirty[t.k]).map(t=>t.l);
+      if(!qtOn || !names.length) return true;
+      window.__qtGuardBusy = true; let v = "stay";
+      try{ v = await svDialog({ tone:"y", title:"Not saved yet — "+(qtLabel(refFilter)||"this quote"), lines:names,
+        note:"You are opening "+what+". These tabs (red) have changes that are not saved. If you open it now, those changes are lost.",
+        buttons:[{ t:"Stay here", v:"stay" }, { t:"Stay and save", v:"save", pri:true }, { t:"Open without saving", v:"go", warn:true }] }); }
+      finally{ window.__qtGuardBusy = false; }
+      if(v==="save"){ try{ await qtSaveAll(); }catch(e){} return false; }
+      if(v!=="go") return false;
+      try{ await logAudit("UPDATE","unsaved",String(refFilter||""),"Quote tabs: opened "+what+" without saving — "+names.join(", "),user?.username||"unknown",null,null); }catch(e){}
+      setShowCommercialTerms(false); setShowCartScreen(false); setShowDocumentsPanel(false); setShowQuoteActivityPanel(false); setHistoryOpen(false);
+      setShowExtraPrice(false); setShowInternalNotes(false); setShowGlobalTestPicker(false); setHeaderEditOpen(false);
+      setQtDirty({}); try{ if(typeof svClear==="function") svClear(); }catch(e){}
+      return true; } };
   // ---- Datasheets tab: one row per Sl No, its review status, Open / Edit ----
   useEffect(()=>{
     if(!qtOn || !refFilter || showDatasheet) return; let dead = false;
@@ -24546,7 +24585,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
           onClick:()=>{ window.__soNewPending = true; if(onGoToTab) onGoToTab("sale_order_entry"); }, why:null}
         : {id:"new",label:"New quote",icon:"plus",color:"#1f2320",onClick:handleMakeNewQuoteClick, why:null},
       {id:"all",label:isSO?"All Order Acceptances":"All quotes",icon:"list",color:"#1f2320",
-        onClick:()=>{setRefFilter("");setRefSearchDisplay("");setSlNoFilter("");},
+        onClick:()=>qtGo("__all", ()=>{setRefFilter("");setRefSearchDisplay("");setSlNoFilter("");}, null, "the list of all quotes"),
         why:refFilter?null:"You're already looking at all of them."}
     ]},
     {key:"this",cap:isSO?"This Order Acceptance":"This quote",row:1,items:[
@@ -38648,6 +38687,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"2 Dec 2026", summary:"Built on 2026-12-02T08:00:00Z, on top of 2026-12-02T07:00:00Z. No SQL. (1) PROFORMA INVOICES (Accounts' answers, 2 Dec): the advance % is of the BASIC value only — the old advance box now says '% of the basic value' and works on the basic (issued PIs keep what they went out with). The final (balance) PI takes off EVERY other milestone: what was received, an unpaid PI's amount (fold / leave as before), and a milestone not claimed yet at its own % of the basic — one still to come (delivery, retention: 'on the tax invoice') and an advance that never had a PI ('claimed separately'). An advance with no PI and nothing received gives a warning to raise its PI (the PI can still be issued). The unpaid-PI line now reads 'PI raised, payment awaited'. FFS PI…: on the Payment milestones panel (OA and PI screens), Accounts can mark a milestone as claimed on a PI raised in FFS — FFS PI number, date, amount asked, money received and date. The final PI takes it off and prints it as a PI (no FFS wording). Super Admins can Unlink FFS. Money against a PI made in the app still comes in only through a Receipt voucher. (2) QUOTE TABS: opening another quote (Quote# box, header search, New quote, All quotes) while a tab is red now asks first — Stay here / Stay and save / Open without saving." },
   { date:"2 Dec 2026", summary:"Built on 2026-12-02T07:00:00Z, on top of 2026-12-02T05:00:00Z. No SQL. QUOTE SCREEN — MORE ROOM (Quote screen only; every other screen unchanged). On the Quote screen the app header is one line (logo, version, search boxes, Ask, flags, Approvals, bell, calendar, \u2630 for the rest, \u25b4 Fold); the menu is one row with Help \u25be; the alert chips sit on the breadcrumb line. \u25b4 Fold folds header, menu and breadcrumb into one thin bar (click it to bring them back); scrolling down slides the header away, scrolling up brings it back. The quote strip is one line: quote box \u00b7 STAGE chip with readiness bar \u00b7 Cost / Sales / Material chips \u00b7 OA chip \u00b7 Saved \u00b7 Preview Quote \u00b7 Create OA \u00b7 Amend \u00b7 More (Old view now in More). On the tab row: \u25b4 Fold strip (one slim line) and \u26f6 Full screen (only the tabs and the tab; browser bars and the Windows taskbar hide; Esc to come back). Both folds are remembered per person. The stage card shows on the Quote header tab. SOP: Screen layout \u2014 tabs, fold and full screen." },
   { date:"2 Dec 2026", summary:"Built on 2026-12-02T05:00:00Z, on top of 2026-12-02T03:00:00Z. No SQL. QUOTE SCREEN AS TABS (Quotes only; the Order Acceptance screen is unchanged). The ribbon is one strip: search \u00b7 Save \u00b7 Preview Quote \u00b7 Create Order Acceptance \u00b7 Amend \u00b7 Old view \u00b7 More (New, All quotes, Generate Quote PDF, Summarised datasheets, Multiple POs, Quotes Report, Close, Delete). Ten tabs: Quote header \u00b7 BOM \u00b7 Datasheets \u00b7 Cart & pricing \u00b7 Commercial terms \u00b7 Preview Quote \u00b7 Documents \u00b7 Follow-ups & history \u00b7 NDE & extras \u00b7 Reports; the pop-ups now sit inside their tab. A quote with Sl Nos opens on BOM, a new one on Quote header. A tab with a change not saved turns red; Save presses the Save of every red tab. Preview Quote shows the quote PDF on screen, made by the same code (nothing saved); Download / Print makes it the usual way. Datasheets tab: one row per Sl No with review status, also a chip on each Sl No in BOM. Reports tab: all the existing exports (Summary renamed BOM summary) plus NEW Margin by Sl No, Revision compare and Customer's past quotes. \u21a9 Old view brings back the ribbon screen as before (fallback until the new one runs properly)." },
   { date:"2 Dec 2026", summary:"Built on 2026-12-02T03:00:00Z, on top of 2026-12-01T11:00:00Z. No SQL. BOOLEAN BUILD \u2014 master screens' Search box: Setup \u203a Material shapes (and every other master with a tick-box or number column: Approvals, Document Categories, Hand-over Reasons, Register Tabs, Sales Regions, Contacts, Task types\u2026) failed with \"operator does not exist: boolean ~~* unknown\" because the search tried a text match on tick-box columns. Now only text columns are searched; typing yes / no (or ticked / unticked) finds rows by their tick-boxes. Same fix in the Export preview of a searched master." },
@@ -94078,7 +94118,7 @@ async function pmSave(cn, list, user, existing){
   if(list.filter(x=>x.kind==="balance").length>1) throw new Error("Only one milestone can be the balance (the final PI before despatch).");
   if(list.some(x=>!String(x.label||"").trim())) throw new Error("Every milestone needs a name.");
   const by = user?.username||"";
-  const keep = (existing||[]); const used = keep.filter(r=>r.proforma_id || (Number(r.received_amount)||0)>0 || (r.claims&&r.claims.length));
+  const keep = (existing||[]); const used = keep.filter(r=>r.proforma_id || r.proforma_no || (Number(r.received_amount)||0)>0 || (r.claims&&r.claims.length));
   for(const r of keep){ if(!list.some(x=>x.id===r.id)){ if(used.includes(r)) throw new Error("Milestone “"+r.label+"” already has a PI or a receipt — it cannot be removed."); await sb.from("pay_milestone_tbl").delete().eq("id",r.id); } }
   if(list.some(x=>!x.trigger_event)) throw new Error("Every milestone needs “When due” — the event it waits for.");
   if(list.some(x=>!(Number(x.percent)>0))) throw new Error("Every milestone needs its % (more than 0).");
@@ -94105,6 +94145,33 @@ async function pmReceive(m, a, user){
     if(so && !so.trigger_advance_at) await ndSetTrigger(m.contract_number, "trigger_advance_at", a.on, me||user?.username, "Advance received ("+amt+")"); }catch(e){ console.warn("advance date", e); } }
   await logAudit("INSERT","pay_receipt_tbl",m.contract_number,"Received "+amt+" against milestone “"+m.label+"”"+(a.ref?" · "+a.ref:""),user?.username||"",null,null);
 }
+// 2026-12-02T08:00:00Z: a milestone claimed on a PI raised in FFS (before the app) — Accounts links that PI to the milestone, with
+// the money already received against it. The FFS PI number goes on the milestone ("FFS …"); the money goes in the old-receipts
+// table (pay_receipt_tbl, the same place as Ganesh's legacy load), so the final PI takes it off. Only for FFS PIs: money against
+// a PI made in the app comes in only through a Receipt voucher.
+async function pmLinkFfs(m, a, user){
+  const no = String(a.no||"").trim().replace(/^FFS\s*/i,""); if(!no) throw new Error("Give the FFS PI number.");
+  const asked = r2(Number(a.asked)); if(!(asked>0)) throw new Error("Give the amount the FFS PI asked.");
+  const got = r2(Number(a.got)||0); if(got<0) throw new Error("The amount received cannot be below zero.");
+  if(got>0 && !a.on) throw new Error("Give the date the money was received.");
+  if(got>asked+0.5) throw new Error("Received ("+got+") is more than the FFS PI asked ("+asked+").");
+  const label = "FFS "+no;
+  const { error } = await sb.from("pay_milestone_tbl").update({ proforma_no:label, claimed_amount:asked, status:"PI sent" }).eq("id",m.id).is("proforma_id",null);
+  if(error) throw new Error(error.message);
+  await logAudit("UPDATE","pay_milestone_tbl",m.contract_number,"Milestone “"+m.label+"” "+m.percent+"% claimed on FFS PI "+no+(a.date?" of "+fmtDMY(a.date):"")+" for "+asked,user?.username||"",{ proforma_no:m.proforma_no||null },{ proforma_no:label, claimed_amount:asked });
+  if(got>0) await pmReceive({ ...m, claimed_amount:asked, received_amount:Number(m.received_amount)||0 }, { amount:got, on:a.on, ref:label+(String(a.ref||"").trim()?" · "+String(a.ref).trim():""), note:"Received against FFS PI "+no+" (before the app)" }, user);
+}
+async function pmUnlinkFfs(m, user){
+  if(!/^FFS /.test(String(m.proforma_no||""))) throw new Error("This milestone is not on an FFS PI.");
+  if(m.status==="Folded" || m.status==="Settled") throw new Error("This milestone is already "+m.status.toLowerCase()+" — it cannot be unlinked.");
+  const { error: dErr } = await sb.from("pay_receipt_tbl").delete().eq("milestone_id",m.id).like("ref","FFS %");
+  if(dErr) throw new Error("Could not take off the FFS receipt: "+dErr.message);
+  const { data: rest } = await sb.from("pay_receipt_tbl").select("amount").eq("milestone_id",m.id);
+  const left = r2((rest||[]).reduce((n,x)=>n+(Number(x.amount)||0),0));
+  const { error } = await sb.from("pay_milestone_tbl").update({ proforma_no:null, claimed_amount:null, received_amount:left, received_on: left>0 ? m.received_on : null, status: left>0 ? "Received" : "Pending PI" }).eq("id",m.id);
+  if(error) throw new Error(error.message);
+  await logAudit("UPDATE","pay_milestone_tbl",m.contract_number,"Milestone “"+m.label+"”: link to "+m.proforma_no+" taken off (Super Admin)",user?.username||"",{ proforma_no:m.proforma_no, received_amount:m.received_amount },{ proforma_no:null, received_amount:left });
+}
 // what a PI claims, from the milestones it is for
 function pmClaim(sel, ms, calc, lines, fold){
   if(!sel || !sel.length) return null;
@@ -94115,13 +94182,23 @@ function pmClaim(sel, ms, calc, lines, fold){
     const cBasic = r2((lines||[]).reduce((n,l)=>n+(Number(l.unit_price)||0)*(Number(l.ordered_qty)||Number(l.qty)||0),0));
     const share = cBasic>0 ? Math.min(1, r2(calc.basic_total/cBasic*10000)/10000) : 1;
     const less = [];
-    ms.filter(m=>m.kind!=="balance" && m.kind!=="delivery" && (m.proforma_id || (Number(m.received_amount)||0)>0)).forEach(m=>{
+    const lot = share<1 ? " × "+Math.round(share*1000)/10+"% (this lot)" : "";
+    const piTxt = (no)=>{ if(!no) return ""; const n = String(no).replace(/^FFS\s+/i,""); return (/^PI/i.test(n)?"":"PI ")+n+" — "; };   // no FFS wording on the print
+    ms.filter(m=>m.kind!=="balance").forEach(m=>{
       const claimed = Number(m.claimed_amount)||0, got = Number(m.received_amount)||0;
-      const unpaid = claimed>0 && got+0.5<claimed; const f = fold[m.id];
-      const base = unpaid ? (f==="fold" ? got : claimed) : (got||claimed);
-      const amt = r2(base*share); if(!(amt>0)) return;
-      less.push({ id:m.id, pi:m.proforma_no||"", label:m.label, pct:m.percent, amount:amt, unpaid, fold:unpaid ? (f||"") : "",
-        text:"Less: "+(m.proforma_no?(/^PI/i.test(m.proforma_no)?"":"PI ")+m.proforma_no+" — ":"")+m.label+" "+m.percent+"%"+(share<1?" × "+Math.round(share*1000)/10+"% (this lot)":"")+(unpaid ? (f==="fold" ? " (received part; rest folded into this PI)" : " (not yet received)") : (m.received_on ? " (received "+fmtDMY(m.received_on)+")" : "")) }); });
+      if(m.proforma_id || m.proforma_no || got>0){
+        const unpaid = claimed>0 && got+0.5<claimed; const f = fold[m.id];
+        const base = unpaid ? (f==="fold" ? got : claimed) : (got||claimed);
+        const amt = r2(base*share); if(!(amt>0)) return;
+        less.push({ id:m.id, pi:m.proforma_no||"", label:m.label, pct:m.percent, amount:amt, unpaid, fold:unpaid ? (f||"") : "",
+          text:"Less: "+piTxt(m.proforma_no)+m.label+" "+m.percent+"%"+lot+(unpaid ? (f==="fold" ? " (received part; rest folded into this PI)" : " (PI raised, payment awaited)") : (m.received_on ? " (received "+fmtDMY(m.received_on)+")" : "")) });
+        return; }
+      // 2026-12-02T08:00:00Z (Accounts' answer, 2 Dec): every other milestone comes off the balance at its own % of the basic —
+      // one still to come (delivery, retention, a later milestone) and one never claimed (an advance with no PI: taken off, with a warning)
+      const amt = r2((Number(calc.basic_total)||0)*(Number(m.percent)||0)/100); if(!(amt>0)) return;
+      const byInv = m.kind==="delivery" || m.kind==="retention";
+      less.push({ id:m.id, pi:"", label:m.label, pct:m.percent, amount:amt, unpaid:false, fold:"", open:true, skipped: m.kind==="advance",
+        text:"Less: "+m.label+" "+m.percent+"%"+lot+(byInv ? " (on the tax invoice)" : " (claimed separately)") }); });
     const amount = r2(calc.grand_total - less.reduce((n,x)=>n+x.amount,0));
     return { kind:"balance", label:S[0].label, pct, amount, less, share };
   }
@@ -94141,6 +94218,7 @@ function pmChecks(pi, sel, ms, claim, isSA){
   const advPaid = S.filter(m=>m.kind==="advance" && (Number(m.received_amount)||0)>0 && m.proforma_id!==pi.revision_of);
   if(advPaid.length) (isSA ? warn : block).push("The advance is already received"+(isSA?" — issue a second advance PI anyway (Super Admin)?":" — only a Super Admin can issue another advance PI."));
   if(claim && claim.kind==="balance") claim.less.filter(x=>x.unpaid && !x.fold).forEach(x=>block.push((/^PI/i.test(x.pi)?"":"PI ")+x.pi+" ("+x.label+") is not paid yet — choose: fold it into this PI, or leave it out."));
+  if(claim && claim.kind==="balance") claim.less.filter(x=>x.skipped).forEach(x=>warn.push("Advance “"+x.label+"” "+x.pct+"% has no PI and nothing received — it is taken off this PI. Raise the advance PI for it now. If it was raised in FFS, link it first: Payment milestones › FFS PI… on that line."));
   if(claim && claim.kind==="balance" && claim.amount<0) block.push("The balance comes out below zero — check the receipts against the earlier milestones.");
   return { block, warn };
 }
@@ -94378,6 +94456,15 @@ async function pibTdsSweep(user){
 function PayMilestonesPanel({ cn, user, canEdit, canReceive, isSA, onChanged }){
   const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [ed,setEd] = useState(null); const [term,setTerm] = useState(""); const [rec,setRec] = useState(null); const [busy,setBusy] = useState(false);
   const [vch,setVch] = useState({});   // PI build: milestone id → receipt vouchers
+  const [ffs,setFfs] = useState(null); const [ffsList,setFfsList] = useState([]); const [ffsErr,setFfsErr] = useState(""); const [ffsDone,setFfsDone] = useState("");   // 2026-12-02T08:00:00Z: FFS PI link
+  const openFfs = async(m)=>{ setFfsErr(""); setFfsDone(""); const base = { m, no:"", date:"", asked:"", got:"", on:"", ref:"" }; setFfs(base);
+    const L = [];
+    try{ const { data } = await sb.from("legacy_bill_tbl").select("bill_no,bill_date,advance_asked,total,currency").eq("contract_number",String(cn)).eq("kind","proforma"); (data||[]).forEach(x=>L.push({ no:String(x.bill_no||""), date:x.bill_date||"", asked:Number(x.advance_asked)||Number(x.total)||0 })); }catch(e){}
+    try{ const { data } = await sb.from("legacy_pi_tbl").select("pi_no,pi_date,amount").eq("contract_number",String(cn)); (data||[]).forEach(x=>{ if(!L.some(y=>y.no===String(x.pi_no))) L.push({ no:String(x.pi_no||""), date:x.pi_date||"", asked:Number(x.amount)||0 }); }); }catch(e){}
+    setFfsList(L.filter(x=>x.no)); };
+  const saveFfs = async()=>{ setBusy(true); setFfsErr(""); try{ await pmLinkFfs(ffs.m, ffs, user); setFfsDone("✓ Linked — "+ffs.m.label+" is on FFS PI "+String(ffs.no).trim()+"."); setFfs(null); await load(); onChanged && onChanged(); }catch(e){ setFfsErr(String(e.message||e)); } setBusy(false); };
+  const unlinkFfs = async(m)=>{ const v = await svDialog({ tone:"y", title:"Take off the FFS PI link?", lines:[m.sl+" · "+m.label+" — "+m.proforma_no], note:"The milestone goes back to Pending PI and the money entered with the link is taken off.", buttons:[{ t:"Keep it", v:"no" }, { t:"Take it off", v:"yes", warn:true }] });
+    if(v!=="yes") return; setBusy(true); setFfsErr(""); try{ await pmUnlinkFfs(m, user); setFfsDone("✓ Link taken off — "+m.label+"."); await load(); onChanged && onChanged(); }catch(e){ setFfsErr(String(e.message||e)); } setBusy(false); };
   const [ccy,setCcy] = useState("INR");   // 2026-11-28T16:00:00Z: claimed amounts are in the contract's currency
   const load = async()=>{ const r = await pmLoad(cn); setErr(r.err||""); setRows(r.rows);
     try{ const { data: pc } = await sb.from("proforma_tbl").select("currency").eq("contract_number",String(cn)).not("currency","is",null).limit(1); if(pc && pc[0] && pc[0].currency) setCcy(String(pc[0].currency).toUpperCase()); }catch(e){}
@@ -94394,7 +94481,7 @@ function PayMilestonesPanel({ cn, user, canEdit, canReceive, isSA, onChanged }){
     ACC_NAV.edit = null; ACC_NAV.lastType = "Receipt"; ACC_NAV.prePi = { id:pi, at:Date.now() }; setRec(null); appOpenTab("acc_voucher_new"); };
   if(err) return h("div",{style:{fontSize:12,color:colors.danger}},err);
   if(rows===null) return h("div",{style:{fontSize:12,color:colors.muted}},"Reading…");
-  const locked = (rows||[]).some(r=>r.proforma_id || (Number(r.received_amount)||0)>0);
+  const locked = (rows||[]).some(r=>r.proforma_id || r.proforma_no || (Number(r.received_amount)||0)>0);
   const th = (t,w)=> h("th",{style:{textAlign:"left",padding:"4px 6px",fontSize:11,color:colors.muted,borderBottom:"2px solid "+colors.dark,width:w}},t);
   const td = (x,st)=> h("td",{style:{padding:"4px 6px",borderBottom:"1px solid #f0eee6",fontSize:12,verticalAlign:"top",...(st||{})}},x);
   const pill = (s)=>{ const t = { "Pending PI":["#eeece4","#5c5a50"], "PI sent":["#fff4d6","#7a5200"], "Part claimed":["#fff4d6","#7a5200"], "Part received":["#fff4d6","#7a5200"], "Received":["#e4f3ed","#0b5a40"], "Folded":["#efe8fb","#5b3a99"], "Settled":["#e4f3ed","#0b5a40"] }[s]||["#eeece4","#5c5a50"];
@@ -94434,8 +94521,30 @@ function PayMilestonesPanel({ cn, user, canEdit, canReceive, isSA, onChanged }){
           td(m.claimed_amount ? invMoney(m.claimed_amount,ccy) : "—"), td(h("span",null,(Number(m.received_amount)||0)>0 ? invMoney(m.received_amount,"INR")+(m.received_on?" · "+fmtDMY(m.received_on):"") : "—",
             (vch[m.id]||[]).length ? h("div",{style:{fontSize:10.5}}, (vch[m.id]||[]).map((v,j)=>h("span",{key:j,"data-testid":"pm-vch",title:"Receipt voucher "+v.voucher_no+" — "+accInr(v.amount)+" against "+v.pi+". Click to open it in Accounts.",onClick:()=>{ ACC_NAV.popupId = v.id; appOpenTab("acc_vouchers"); },style:{cursor:"pointer",color:"#185fa5",textDecoration:"underline",marginRight:6}}, v.voucher_no+(v.voucher_date?" "+fmtDMY(v.voucher_date):"")))) : null)),
           td(h("span",null,pill(m.status), m.folded_into ? h("div",{style:{fontSize:10.5,color:colors.muted}},"into "+m.folded_into) : null)),
-          td(canReceive && m.proforma_id && m.status!=="Received" && m.status!=="Folded" && m.status!=="Settled" ? h("button",{"data-testid":"pm-receive",title:"Money against a PI is entered only as a Receipt voucher",onClick:()=>setRec({ m }),style:{...btnSmall,fontSize:11}},"Received…") : null))))),
+          td(canReceive && m.proforma_id && m.status!=="Received" && m.status!=="Folded" && m.status!=="Settled" ? h("button",{"data-testid":"pm-receive",title:"Money against a PI is entered only as a Receipt voucher",onClick:()=>setRec({ m }),style:{...btnSmall,fontSize:11}},"Received…")
+            : canReceive && m.kind!=="balance" && !m.proforma_id && !m.proforma_no && !((Number(m.received_amount)||0)>0) && m.status!=="Folded" && m.status!=="Settled" ? h("button",{"data-testid":"pm-ffs",disabled:busy,title:"This milestone was claimed on a PI raised in FFS (before the app) — link that PI and the money received, so the final PI takes it off",onClick:()=>openFfs(m),style:{...btnSmall,fontSize:11}},"FFS PI…")
+            : isSA && /^FFS /.test(String(m.proforma_no||"")) && m.status!=="Folded" && m.status!=="Settled" ? h("button",{"data-testid":"pm-ffs-off",disabled:busy,title:"Super Admin: take off the FFS PI link (if it was linked by mistake)",onClick:()=>unlinkFfs(m),style:{...btnSmall,fontSize:11}},"Unlink FFS") : null))))),
+      ffsDone ? h("div",{"data-testid":"pm-ffs-done",style:{fontSize:12,color:"#0f6a4c",marginTop:6}},ffsDone) : null,
+      ffsErr && !ffs ? h("div",{style:{fontSize:12,color:colors.danger,marginTop:6}},ffsErr) : null,
       canEdit && (!locked || isSA) ? h("button",{"data-testid":"pm-edit-btn",onClick:startEdit,style:{...btnSmall,marginTop:6}},locked?"Edit milestones (Super Admin)":"Edit milestones") : null),
+    ffs ? (()=>{ const up = (k,v)=>setFfs(x=>({ ...x, [k]:v })); const req = h("span",{style:{color:"#d11"}}," *"); const lab = (t,r)=>h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:2}},t,r?req:null);
+      const pick = (no)=>{ const x = ffsList.find(y=>y.no===no); setFfs(f=>({ ...f, no, date: x ? String(x.date||"").slice(0,10) : f.date, asked: x && x.asked ? String(x.asked) : f.asked })); };
+      return h(OsModal,{ title:"Claimed on an FFS PI — milestone "+ffs.m.sl+" "+ffs.m.label+" "+ffs.m.percent+"%", sub:"Contract "+cn+" · for a PI raised in FFS before the app", onClose:()=>setFfs(null), width:600 },
+        h("div",{"data-testid":"pm-ffs-dlg",style:{fontSize:13,lineHeight:1.5}},
+          h("div",{style:{background:"#e6f1fb",border:"1px solid #b9d4ee",borderRadius:8,padding:"8px 11px",marginBottom:10,fontSize:12.5}},"Use this only when the PI for this milestone was raised in FFS. The final PI made in the app then takes off what was received against it (or what it asked, while unpaid). Money against a PI made in the app is entered as a Receipt voucher, not here."),
+          h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}},
+            h("div",null, lab("FFS PI number",1), h("input",{"data-testid":"pm-ffs-no",list:"pm-ffs-list",value:ffs.no,onChange:e=>pick(e.target.value),placeholder:ffsList.length?"Pick or type":"Type the FFS PI number",style:{...inputStyle,width:"100%"}}),
+              h("datalist",{id:"pm-ffs-list"}, ffsList.map(x=>h("option",{key:x.no,value:x.no}, (x.date?fmtDMY(x.date)+" · ":"")+(x.asked?invMoney(x.asked,ccy):"")))),
+              ffsList.length ? null : h("div",{style:{fontSize:11,color:colors.muted,marginTop:2}},"No FFS proforma of this contract is in the Invoice & PI Register — type the number.")),
+            h("div",null, lab("FFS PI date"), h("input",{type:"date",value:ffs.date,onChange:e=>up("date",e.target.value),style:{...inputStyle,width:"100%"}})),
+            h("div",null, lab("Amount the FFS PI asked ("+ccy+")",1), h("input",{"data-testid":"pm-ffs-asked",value:ffs.asked,onChange:e=>up("asked",e.target.value.replace(/[^\d.]/g,"")),style:{...inputStyle,width:"100%",textAlign:"right"}})),
+            h("div",null, lab("Received against it ("+ccy+")"), h("input",{"data-testid":"pm-ffs-got",value:ffs.got,onChange:e=>up("got",e.target.value.replace(/[^\d.]/g,"")),placeholder:"0 if not received yet",style:{...inputStyle,width:"100%",textAlign:"right"}})),
+            h("div",null, lab("Date received",Number(ffs.got)>0), h("input",{"data-testid":"pm-ffs-on",type:"date",value:ffs.on,onChange:e=>up("on",e.target.value),style:{...inputStyle,width:"100%"}})),
+            h("div",null, lab("Bank reference / FFS receipt no"), h("input",{value:ffs.ref,onChange:e=>up("ref",e.target.value),style:{...inputStyle,width:"100%"}}))),
+          ffsErr ? h("div",{"data-testid":"pm-ffs-err",style:{fontSize:12,color:colors.danger,marginTop:8}},ffsErr) : null,
+          h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:8}},"Who can do this: the Finance & Accounts Manager ("+(postHolders("accounts").join(" or ")||"—")+"), the Finance Director ("+(postHolders("finance_director").join(" or ")||"—")+") and super admins. A wrong link is taken off by a Super Admin (Unlink FFS).")),
+        h("div",{style:{display:"flex",justifyContent:"flex-end",gap:8,marginTop:12}}, h("button",{onClick:()=>setFfs(null),style:btnSecondary},"Cancel"),
+          h("button",{"data-testid":"pm-ffs-save",onClick:saveFfs,disabled:busy||!String(ffs.no).trim()||!(Number(ffs.asked)>0),style:btnPrimary},busy?"Linking…":"Link the FFS PI"))); })() : null,
     rec ? h(OsModal,{ title:"Money received against "+(rec.m.proforma_no||"this PI"), sub:"Contract "+cn+" · milestone "+rec.m.sl+" "+rec.m.label+(rec.m.claimed_amount?" · claimed "+invMoney(rec.m.claimed_amount,"INR"):""), onClose:()=>setRec(null), width:560 },
       h("div",{"data-testid":"pm-rec-where",style:{fontSize:13,lineHeight:1.55}},
         h("div",{style:{background:"#e6f1fb",border:"1px solid #b9d4ee",borderRadius:8,padding:"10px 12px",marginBottom:8}},
@@ -99935,7 +100044,10 @@ function DirectInvoicesScreen({ user }){
 function piLabel(pi){ return pi && pi.pi_no ? pi.pi_no+(Number(pi.rev)?" Rev "+pi.rev:"") : "PI draft"; }
 function piAdvance(pi){
   const cur = String(pi.currency||"INR").toUpperCase(); const pct = Number(pi.advance_percent)||0;
-  if(pct>0){ const v = (Number(pi.grand_total)||0)*pct/100; return cur==="INR" ? Math.round(v) : r2(v); }
+  // 2026-12-02T08:00:00Z (Accounts, 2 Dec): the advance % is of the BASIC value only — no GST, P&F or freight on it.
+  // An issued PI keeps the amount it went out with.
+  if(pct>0 && pi.status && pi.status!=="Draft" && Number(pi.advance_amount)>0) return r2(Number(pi.advance_amount));
+  if(pct>0){ const base = pi.basic_total!=null && pi.basic_total!=="" ? Number(pi.basic_total)||0 : Number(pi.grand_total)||0; const v = base*pct/100; return cur==="INR" ? Math.round(v) : r2(v); }
   return r2(Number(pi.advance_amount)||0);
 }
 async function piHist(pi, action, by, note){ try{ await sb.from("proforma_hist_tbl").insert({ proforma_id:pi.id||null, contract_number:pi.contract_number||null, action, by_user:by||"", note:note||null }); }catch(e){} }
@@ -100196,7 +100308,7 @@ function ProformaEditor({ user, me, P, piId, onClose, onChanged, onOpen }){
             h("label",{style:{marginLeft:6}},h("input",{type:"radio","data-testid":"pi-fold-in",disabled:!editable,checked:fold[x.id]==="fold",onChange:()=>setFold(f=>({...f,[x.id]:"fold"}))})," Fold it into this PI"),
             h("label",{style:{marginLeft:10}},h("input",{type:"radio","data-testid":"pi-fold-out",disabled:!editable,checked:fold[x.id]==="leave",onChange:()=>setFold(f=>({...f,[x.id]:"leave"}))})," Leave it out (stays open)"))) : null,
           h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:4}},"Earlier PIs ask the milestone % of the basic value. The balance (final PI) asks the whole total less what was received — the quantities on this PI decide its share (part despatch).")) : null),
-      msOn ? null : row(fld("Advance asked — % of the total","advance_percent",{w:200}),
+      msOn ? null : row(fld("Advance asked — % of the basic value","advance_percent",{w:220}),
         h("label",{style:{display:"flex",flexDirection:"column",gap:3,fontSize:11.5,color:colors.muted,flex:"1 1 220px"}}, pctOn ? "Advance amount ("+cur+") — from the %" : "…or a fixed advance amount ("+cur+")",
           h("input",{value: pctOn ? invMoney(adv,cur) : (pi.advance_amount==null?"":pi.advance_amount), disabled:!editable||pctOn, onChange:e=>set("advance_amount",e.target.value.replace(/[^\d.]/g,"")), style:inputStyle, "data-f":"advance_amount"})),
         h("div",{style:{flex:"1 1 260px",fontSize:11.5,color:colors.muted,alignSelf:"flex-end",paddingBottom:6}},"From the Order Acceptance's advance answer. A percentage is worked on the total including tax; leave both empty for a PI with no advance line.")),
