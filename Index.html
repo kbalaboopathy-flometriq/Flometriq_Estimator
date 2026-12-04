@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-04T06:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-04T09:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -14597,6 +14597,93 @@ async function uploadDocFile(entityRef, file){
   return path;
 }
 
+
+// 2026-12-04T08:00:00Z: the client's code on a document, read from the latest "In" entry. No In yet → "No code yet".
+// A resubmission after the code shows the last code and "awaiting Rev n". Status names without a code number show as they are.
+function docCodeNum(t){ const m = String(t||"").match(/code\s*[-_ ]?\s*([1-4])(?![0-9])/i); return m ? m[1] : null; }
+function docRevsNewest(revs){ return (revs||[]).slice().sort((a,b)=> (Number(b.rev_number)||0)-(Number(a.rev_number)||0) || String(b.changed_at||"").localeCompare(String(a.changed_at||""))); }
+function docClientCode(revsNewest, infoOnly){
+  const rs = docRevsNewest(revsNewest).filter(r=>r && !r.legacy_unsent);
+  const lastIn = rs.find(r=>r.direction==="In");
+  if(!lastIn){
+    if(infoOnly && rs.some(r=>r.direction==="Out")) return { k:"info", label:"Info only – no code", awaiting:null };
+    return { k:"none", label:"No code yet", awaiting:null };
+  }
+  const n = docCodeNum(lastIn.status) || docCodeNum(lastIn.what_changed) || docCodeNum(lastIn.reason);
+  const name = String(lastIn.status||"").replace(/-Awarded|-Proceed/g,"").trim();
+  const top = rs[0];
+  const awaiting = top && top.direction==="Out" && Number(top.rev_number)>Number(lastIn.rev_number) ? "awaiting Rev "+top.rev_number : null;
+  return { k: n || "other", label:(n ? "Code "+n : (name || "Returned – no code"))+" · Rev "+lastIn.rev_number, awaiting };
+}
+const DOC_CODE_TONE = { "1":["#d7f3dd","#17692b"], "2":["#e3f0d0","#4b6d12"], "3":["#ffe2c6","#a3500b"], "4":["#fcd6d6","#a01818"], other:["#dfeafb","#24508f"], none:["#e7eaee","#4b5663"], info:["#e6eef6","#2f5f8a"] };
+function DocCodeChips({ revs, infoOnly, size }){
+  const c = docClientCode(revs, infoOnly); const t = DOC_CODE_TONE[c.k]||DOC_CODE_TONE.other; const fs = size||10.5;
+  return h("span",{"data-testid":"doc-code","data-code":c.k,style:{display:"inline-flex",gap:4,alignItems:"center",flexWrap:"wrap",verticalAlign:"middle"}},
+    h("span",{title:"The client's code, from the latest entry received from the client",style:{fontSize:fs,fontWeight:700,borderRadius:9,padding:"1px 7px",background:t[0],color:t[1],whiteSpace:"nowrap"}},c.label),
+    c.awaiting ? h("span",{"data-testid":"doc-code-await",style:{fontSize:fs,fontWeight:700,borderRadius:9,padding:"1px 7px",background:"#fdf0c8",color:"#7a5a00",whiteSpace:"nowrap"}},c.awaiting) : null);
+}
+// a revision row in a common shape: { rev_number, direction, status, changed_at, changed_by, why, link }
+function docHxWhy(r, client){ const why = [r.what_changed||r.reason, r.notes && r.notes!==(r.what_changed||r.reason) ? r.notes : null].filter(Boolean).join(" — "); return client ? (r.direction==="In" ? why : "") : why; }
+async function docHistPdf(entity, cust, groups, client, newest, me){
+  try{
+    const co = await pdfCompanyFor(null); const { jsPDF } = window.jspdf; const doc = new jsPDF({ orientation:"landscape", unit:"mm", format:"a4" });
+    const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight();
+    const head = ()=>{ drawPdfLetterhead(doc, W, co, {logoW:40,logoH:20}); doc.setDrawColor(200,197,185); doc.setLineWidth(0.4); doc.line(10, 27, W-10, 27);
+      doc.setFontSize(12); doc.setFont(undefined,"bold"); doc.setTextColor(28,31,26); doc.text("Document History", 12, 35);
+      doc.setFontSize(9); doc.setFont(undefined,"normal"); doc.text("As on "+fmtDMY(new Date().toISOString())+(client||!me?"":" · printed by "+me), W-12, 35, {align:"right"}); };
+    head();
+    doc.setFontSize(10.5); doc.setFont(undefined,"bold"); doc.text(String(entity)+(cust?"  ·  "+cust:""), 12, 42);
+    doc.setFont(undefined,"normal"); doc.setFontSize(8.5); doc.text(groups.length+" document"+(groups.length===1?"":"s"), 12, 47);
+    const cols = client ? ["Rev","In / Out","Date","Status","Client's comment"] : ["Rev","In / Out","Date","Status","What changed / client's comment","By"];
+    const body = [];
+    groups.forEach(g=>{ const cc = docClientCode(g.revs, g.infoOnly);
+      body.push([{ content:g.name+(g.no?"   ·   "+g.no:"")+"   ·   Client code: "+cc.label+(cc.awaiting?" ("+cc.awaiting+")":""), colSpan:cols.length, styles:{ fontStyle:"bold", fillColor:[234,240,248], textColor:[29,61,110] } }]);
+      const rs = newest ? g.revs : [...g.revs].reverse();
+      if(!rs.length) body.push([{ content:"No revision yet", colSpan:cols.length, styles:{ textColor:[120,120,110], fontStyle:"italic" } }]);
+      rs.forEach(r=>{ const row = ["R"+r.rev_number, r.direction==="Out"?"Out (sent)":r.direction==="In"?"In (returned)":(r.direction||""), r.changed_at?fmtDMY(r.changed_at):"", String(r.status||"").replace(/-Awarded|-Proceed/g,""), docHxWhy(r, client)]; if(!client) row.push(r.changed_by||""); body.push(row); }); });
+    doc.autoTable({ startY:51, head:[cols], body, theme:"grid", margin:{ left:12, right:12, top:41 },
+      headStyles:{ fillColor:[244,242,234], textColor:[28,31,26], fontStyle:"bold", fontSize:8, lineColor:[216,212,197], lineWidth:0.2 },
+      bodyStyles:{ fontSize:8, lineColor:[216,212,197], lineWidth:0.2 },
+      columnStyles: client ? { 0:{cellWidth:14}, 1:{cellWidth:26}, 2:{cellWidth:24}, 3:{cellWidth:72} } : { 0:{cellWidth:14}, 1:{cellWidth:26}, 2:{cellWidth:24}, 3:{cellWidth:62}, 5:{cellWidth:32} },
+      didDrawPage:(d)=>{ if(d.pageNumber>1) head(); } });
+    const np = doc.internal.getNumberOfPages();
+    for(let i=1;i<=np;i++){ doc.setPage(i); doc.setFontSize(7.5); doc.setTextColor(140,140,140); doc.text(pdfFooterCompanyName(co)+" · "+entity+" · Page "+i+" of "+np, W/2, H-6, {align:"center"}); }
+    pdfShow(doc, ("Document_history_"+entity+(groups.length===1?"_"+(groups[0].no||groups[0].name):"")+(client?"_client":"")+"_"+toISODate(new Date())).replace(/[^A-Za-z0-9_-]+/g,"_")+".pdf");
+  }catch(e){ alert("Could not make the PDF:\n\n"+(e&&e.message||e)); }
+}
+// screen view of the history of one document or all documents of a quote / contract / PO (Documents box)
+function DocHistModal({ title, entity, cust, groups, me, onClose }){
+  const [newest,setNewest] = useState(true); const [shut,setShut] = useState({});
+  useEffect(()=>{ const k = (e)=>{ if(e.key==="Escape"){ e.stopPropagation(); onClose(); } }; window.addEventListener("keydown",k,true); return ()=>window.removeEventListener("keydown",k,true); },[]);
+  const th = { textAlign:"left", padding:"5px 7px", fontSize:10.5, color:colors.muted, fontWeight:600, background:"#faf9f4" }; const td = { padding:"5px 7px", fontSize:12, borderTop:"1px solid #f0eee8", verticalAlign:"top" };
+  const n = groups.reduce((a,g)=>a+g.revs.length,0);
+  return h("div",{"data-testid":"doc-hist-modal",style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:1900,display:"flex",alignItems:"center",justifyContent:"center",padding:16},onClick:onClose},
+    h("div",{onClick:e=>e.stopPropagation(),style:{background:"#fff",borderRadius:10,width:"min(1100px, 96vw)",maxHeight:"calc(90vh / var(--uiz,1))",overflow:"auto",padding:"14px 18px"}},
+      h("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:4}},
+        h("b",{style:{fontSize:15}},"📜 "+title),
+        h("span",{style:{fontSize:11.5,color:colors.muted}},groups.length+" document"+(groups.length===1?"":"s")+" · "+n+" entr"+(n===1?"y":"ies")),
+        h("span",{style:{marginLeft:"auto"}}),
+        h("button",{style:btnSmall,onClick:()=>setNewest(!newest)},newest?"Newest first ↓":"Oldest first ↑"),
+        h("button",{"data-testid":"doc-hist-pdf",style:btnSmall,onClick:()=>docHistPdf(entity, cust, groups, false, newest, me)},"📄 PDF — internal"),
+        h("button",{"data-testid":"doc-hist-pdf-client",style:btnSmall,onClick:()=>docHistPdf(entity, cust, groups, true, newest, me)},"📄 PDF — for the client"),
+        h("button",{style:{...btnSmall,background:"#2a6db0",color:"#fff",borderColor:"#2a6db0",fontWeight:700},onClick:onClose},"Close (Esc)")),
+      h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:10}},"Each document with its client code and every revision. The client PDF leaves out names, our notes and file links; the client's own comments stay."),
+      groups.map(g=>{ const s = !!shut[g.key]; const rs = newest ? g.revs : [...g.revs].reverse();
+        return h("div",{key:g.key,"data-testid":"doc-hist-doc",style:{border:"1px solid "+colors.border,borderRadius:8,marginBottom:10,overflow:"hidden"}},
+          h("div",{onClick:()=>setShut({...shut,[g.key]:!s}),style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",padding:"7px 10px",background:"#f6f8fb",cursor:"pointer"}},
+            h("span",null,s?"▸":"▾"), h("b",{style:{fontSize:13}},g.name), h("span",{style:{fontFamily:"monospace",fontSize:11.5,color:colors.muted}},g.no||"no number yet"),
+            h(DocCodeChips,{ revs:g.revs, infoOnly:g.infoOnly }), h("span",{style:{fontSize:11,color:colors.muted}},g.revs.length+" entr"+(g.revs.length===1?"y":"ies"))),
+          s ? null : rs.length ? h("table",{style:{borderCollapse:"collapse",width:"100%"}},
+            h("thead",null,h("tr",null,["Rev","In / Out","Status","Date","By","What changed / client's comment","File"].map(x=>h("th",{key:x,style:th},x)))),
+            h("tbody",null, rs.map((r,i)=>h("tr",{key:r.id||i},
+              h("td",{style:td},h("b",null,"R"+r.rev_number)),
+              h("td",{style:td},h("span",{style:{fontSize:10.5,fontWeight:700,borderRadius:5,padding:"0 6px",background:r.direction==="Out"?"#fff4d6":"#e6f1fb",color:r.direction==="Out"?"#854f0b":"#0c447c"}},r.direction==="Out"?"Out — we sent":r.direction==="In"?"In — client returned":(r.direction||""))),
+              h("td",{style:td},String(r.status||"").replace(/-Awarded|-Proceed/g,"")), h("td",{style:{...td,whiteSpace:"nowrap"}},r.changed_at?fmtDMY(r.changed_at):""),
+              h("td",{style:td},r.changed_by||""), h("td",{style:td},docHxWhy(r,false)||"—"),
+              h("td",{style:td}, r.link ? h("a",{href:r.link,target:"_blank",rel:"noopener noreferrer",style:{color:"#2a6db0",fontWeight:700,textDecoration:"none"}},"🔗 open") : "—")))))
+            : h("div",{style:{padding:"8px 10px",fontSize:12,color:colors.muted}},"No revision yet."));
+      })));
+}
 function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth, onChanged, onClose }){
   const isContract = mode==="contract";
   const isPo = mode==="po";   // 217: the PO's documents (entity purchase_order)
@@ -14614,6 +14701,8 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
   const [quoteStatus,setQuoteStatus] = useState(null);   // 149: entries lock once the quote leaves Draft
   // 2026-10-30T10:00:00Z: Documents rights (Rights Grid) — admins need no codes; a Closed contract locks for everyone else
   const [soStatus,setSoStatus] = useState(null); const [dlg,setDlg] = useState(0);
+  const [hxOpen,setHxOpen] = useState(null); const [hxCust,setHxCust] = useState("");   // 2026-12-04T08:00:00Z: 📜 Document history ("all" | doc id)
+  useEffect(()=>{ if(!isContract || !entityRef) return; sb.from("sale_order_tbl").select("customer_name").eq("contract_number",entityRef).maybeSingle().then(({data})=>setHxCust(data ? data.customer_name||"" : "")).catch(()=>{}); },[isContract, entityRef]);
   const docAdm = isContract && docsAdmin(user);
   const docLockClosed = isContract && soStatus==="Closed" && !docAdm;
   useEffect(()=>{ if(!isContract || !entityRef) return; sb.from("sale_order_tbl").select("status").eq("contract_number",entityRef).maybeSingle().then(({data})=>setSoStatus(data ? data.status : null)).catch(()=>{}); },[isContract, entityRef]);
@@ -15239,7 +15328,8 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
     return h("div",null,
       h("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}},
         h("div",{style:{fontSize:14,fontWeight:700}},docNoShow(d.doc_number, d.client_doc_no, last ? last.rev_number : 0)+(d.doc_name?" — "+d.doc_name:"")),
-        last && last.status && h("span",{style:{fontSize:10.5,padding:"1px 8px",borderRadius:9,...chipStyle(last.status)}},last.status)),
+        last && last.status && h("span",{style:{fontSize:10.5,padding:"1px 8px",borderRadius:9,...chipStyle(last.status)}},last.status),
+        (isContract || isPo) ? h(DocCodeChips,{ revs, infoOnly: isContract ? docInfoOnly(d, cats) : false }) : null),
       h("div",{style:{fontSize:11.5,color:colors.muted,display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}},"Client doc no:",h("b",{"data-testid":"box-doc-cno",style:{color:colors.text}},d.client_doc_no||"\u2014"),
         h("button",{"data-testid":"box-cno-edit",style:{...btnSmall,padding:"1px 7px",fontSize:11},onClick:()=>editBoxCno(d)},d.client_doc_no?"Change":"Add")),   // 2026-11-08
       h("div",{style:{fontSize:11.5,color:colors.muted,margin:"3px 0 8px"}},
@@ -15264,6 +15354,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
           r.is_mandatory ? h("span",{style:{marginLeft:5,fontSize:10,padding:"1px 6px",borderRadius:9,background:"#fff4d6",color:"#854f0b",fontWeight:700}},"Mandatory") : null,
           isContract ? h("button",{onClick:()=>toggleMandatory(r),style:{marginLeft:6,border:"none",background:"none",padding:0,color:"#0c447c",textDecoration:"underline",cursor:"pointer",fontSize:11}},r.is_mandatory?"Not mandatory":"Make mandatory") : null))),
       h("div",{style:{fontSize:13,fontWeight:800,color:"#0c447c",textTransform:"uppercase",letterSpacing:".03em",margin:"12px 0 6px",paddingBottom:4,borderBottom:"2px solid #0c447c",display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}},"This is the trail of the document already submitted",h("span",{style:{fontFamily:"monospace",textTransform:"none",letterSpacing:0,background:"#e6f1fb",borderRadius:5,padding:"1px 7px",fontSize:12.5}},d.doc_number),
+        h("button",{"data-testid":"doc-hist-one",onClick:()=>setHxOpen(String(d.id)),title:"This document's history on screen, with a PDF",style:{...btnSmall,fontSize:10.5,padding:"2px 8px",textTransform:"none",letterSpacing:0,fontWeight:700,color:"#5b3f8f",borderColor:"#d6c8ef",background:"#f3eefb"}},"📜 History"),
         isContract ? h("button",{"data-testid":"doc-del-doc",onClick:()=>delDoc(d),style:{...btnSmall,fontSize:10.5,padding:"2px 8px",textTransform:"none",letterSpacing:0,fontWeight:600,color:"#a3312a",borderColor:"#e0b4ae",marginLeft:"auto"}}, docAdm ? "Delete document" : "Ask to delete document") : null),   // 149
       (!isContract && quoteStatus && quoteStatus!=="Draft" && unlockedDoc!==d.id) ? h("div",{style:{fontSize:11.5,color:"#854f0b",background:"#fff4d6",borderRadius:6,padding:"5px 10px",marginBottom:6}},"\ud83d\udd12 Quote "+entityRef+" has left Draft ("+quoteStatus+") — these entries are locked. Change something by adding a revision below, or a Super Admin unlocks them with a Deletion code.") : null,
       unlockedDoc===d.id ? h("div",{style:{fontSize:11.5,color:"#a3312a",background:"#fdecea",borderRadius:6,padding:"5px 10px",marginBottom:6}},"Unlocked with a Deletion code — edits on this document are flagged.") : null,
@@ -15334,7 +15425,9 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
     );
   };
 
+  const hxGroups = !hxOpen ? [] : (docs||[]).filter(d=>hxOpen==="all" || String(d.id)===hxOpen).map(d=>({ key:String(d.id), name:d.doc_name||d.category||"Document", no:docNoShow(d.doc_number, d.client_doc_no), revs:docRevsNewest(d.revisions), infoOnly: isContract ? docInfoOnly(d, cats) : false }));
   return h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.55)",zIndex:isPo?1700:1000,display:"flex",alignItems:"center",justifyContent:"center",padding:16}},
+    hxOpen ? h(DocHistModal,{ title:"Document history — "+(hxOpen==="all" ? entityRef+(hxCust?" "+hxCust:"")+" (all documents)" : ((hxGroups[0]||{}).name||"")+" · "+entityRef), entity:entityRef, cust:hxCust, groups:hxGroups, me:user?.username||"", onClose:()=>setHxOpen(null) }) : null,
     h("div",{style:{background:"#fff",borderRadius:12,width:"100%",maxWidth:1000,height:"calc(90vh / var(--uiz,1))",display:"flex",flexDirection:"column"}},
       h("div",{style:{padding:"14px 20px 8px",borderBottom:"1px solid "+colors.border}},
         h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10}},
@@ -15347,6 +15440,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
             docLockClosed ? h("div",{"data-testid":"doc-closed",style:{marginTop:8,background:"#fdecea",border:"1px solid #e0b4ae",borderRadius:8,padding:"7px 10px",fontSize:12.5,color:"#7a1f1a"}},
               h("b",null,"🔒 Contract "+entityRef+" is Closed (payment received). "),"Its documents are locked — nothing can be added or changed from your login.", h(WhoCan,{ mod:"docs", pre:"For a change, ask: " })) : null),
           h("div",{style:{display:"flex",gap:8,alignItems:"center"}},
+            h("button",{"data-testid":"doc-hist-all",onClick:()=>setHxOpen("all"),style:{...btnSmall,fontSize:11.5,fontWeight:700,color:"#5b3f8f",borderColor:"#d6c8ef",background:"#f3eefb"},title:"History of every document here — on screen, with a PDF"},"📜 Document history"),
             h("button",{onClick:()=>{ setClPick([]); setClOpen(true); },style:{...btnSmall,fontSize:11.5},title:"Tick several categories at once"},"Pick several…"),
             h("button",{onClick:onClose,style:{background:"none",border:"none",fontSize:16,cursor:"pointer",color:colors.mutedLight}},"✕"))),
         isContract && outstandingMand.length>0 && h("div",{style:{background:"#fdecea",border:"1px solid #f0997b",borderRadius:6,padding:"6px 10px",marginTop:8,fontSize:11,color:"#a3312a"}},
@@ -39048,6 +39142,8 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"4 Dec 2026", summary:"Built on 2026-12-04T09:00:00Z, on top of 2026-12-04T08:00:00Z. No SQL. BUILD B — PAYROLL FILES: every tab of the three pay runs (Wages · Salaries · Directors' remuneration) — the sheet, Weekly hours, Attendance register / time sheet, Computation (read only) and As per law (Super Admin) — has 📄 PDF (preview first) and 📊 Excel in one bar under the tabs; the file follows the month, the set and the employee picked. ⬇ Download all gives the whole set as one combined PDF (a new page per tab) and one Excel workbook (a sheet per tab). Computation and Weekly hours have a View switch: 1. As is, or 2. Table (one row per employee / worker), on screen and in the files. PDF: company header, page numbers, printed by, DRAFT note when not approved, red LEGACY banner for Oct 2026 and before; A3 landscape for wide tables. Excel: real numbers, header row frozen, filters on, live SUM totals. A pressed button says done and greys out until the tab, view, employee or month changes." },
+  { date:"4 Dec 2026", summary:"Built on 2026-12-04T08:00:00Z, on top of 2026-12-04T06:00:00Z. No SQL. Documents: the client's code (Code 1 / 2 / 3 / 4, other status names as they are, or No code yet) shows beside every document — board cards, the card detail, the contract history and the Documents box; a resubmission shows the last code and awaiting Rev n. 📜 Document history button in the Documents box (all documents, and per document on the trail) and on the board card (PDF of the one document, all documents of the contract) — on screen, with internal and client PDFs. Purchase BOM: the approver ticks lines and approves or sends back only those, approves one line at a time, or approves all remaining; flagged ⚠ lines (more than 25% over the Production BOM, bought differently, added, not L1) are marked and can be filtered; approved lines are locked and their PR is made at once; sent-back lines go to the owner with the note once every line is decided; above the material limit the approver ticks I accept the overrun first." },
   { date:"4 Dec 2026", summary:"Built on 2026-12-04T06:00:00Z, on top of 2026-12-04T05:00:00Z. NEEDS SQL: structure_grn_legacy_2026-12-04.sql (both companies) — stock lots / QC inspection lines take the GRN line id (UUID), PO legacy flag, GRN lumpsum used. GRN: a GRN dated before the stock go-live (1 Dec) says so — kept as a record, not posted to stock (opening stock). TAGS: a tag typed on two pieces of a line is refused (every piece its own tag); \"Number from box 1 / Number tags from piece 1\" fills a series (PIP/4344 → 4345 …); suggested tags go on from the GRN's used numbers; the tag column re-reads after each save and shows all tags on click; a line with no tag shows \"— no tag\" in red. BILL: the expected bill is a range — lines + GST, %-charges exact, lumpsum / flat charges up to what is still left on the PO (used up GRN by GRN); legacy POs (made in the old ERP) are not compared — the Accounts Head post gets a card to check the bill by hand. PO: an item line needs Shape, Spec and Grade from the masters (old-ERP lines and traded Sl Nos excepted)." },
   { date:"4 Dec 2026", summary:"Built on 2026-12-04T05:00:00Z, on top of 2026-12-04T04:00:00Z. No SQL. APPROVAL BUILD: Open & approve on a Trade a Sl No — MD concurrence card (Approvals screen and the board lists) opens the Trade pop-up of that contract right there, the Sl No waiting on you lit up, with Concur — trade it / Not agreed — make it (it opened the OA page before). The MD's bell for a trading proposal opens the same pop-up. Any approval with no screen of its own now says so instead of opening the OA. PAYCORRECTIONS (workers): hours exact to the minute (OUT − IN − 30 min lunch, no rounding down); any IN time = present; Sunday / holiday hours count toward the week's OT; an absence on a working day is covered automatically by a comp off when a Sunday / holiday was worked anywhere in the same month (CO; it does not save a holiday forfeited by the absence), then by the leave balance — a day is earned per 20 days worked and is usable as soon as the 20th day is reached — the rest is loss of pay; full-attendance incentive only when every working day is worked (comp offs count), 8 h each, no leave, no permission, no missing OUT time (an IN with no OUT is flagged and holds the incentive). Time sheet shows CO / L·bal / ↗CO and exact hours; Computation explains them. LEGACY: months before November 2026 carry a big red LEGACY banner (check with the Excel payroll) on Payroll, payslips, variance, bank advice, journal, statutory, bonus, Month grid and every pay report; a report period mixing legacy and app months leaves the legacy ones out; legacy pay lines are no longer used for the PT half-year or advance recoveries. Staff: a Present mark is enough (times not checked)." },
   { date:"4 Dec 2026", summary:"Built on 2026-12-04T04:00:00Z, on top of 2026-12-04T03:00:00Z. No SQL. (1) SAVE BADGE never hides a button: a small pill, bottom-right by default; drag the grip ⠿ anywhere — it snaps to the nearest edge and is remembered per person on this computer (one place for all screens); double-click the grip to put it back; – shrinks it to a yellow dot (draggable; click to show again); Saved ✓ / Save failed show at the same spot. (2) MUTHU — follow-ups: one thread per customer + offer number without -Rev-n, so a call logged on a new revision closes the follow-ups of earlier revisions (My Day, follow-up tracker, Sales Team Desk); a latest call with no next date closes the offer. (3) REAGHU — one P&F everywhere: the quote revision dialog now sets P&F with the same control as the main form (Percentage / Lumpsum / Nil / Included); Nil and Included = 0 % with that word printed; the old free-text P&F is no longer written and is cleared when P&F is set; the main form gets Nil / Included too. NEW Sales › Funnel › P&F text check: quotes whose old P&F text differs from what the PDF prints." },
@@ -48571,6 +48667,16 @@ const pbSpec = (l)=> (l.ov && imtT(l.ov.spec)) || l.spec;
 const pbUom = (l)=> (l.ov && imtT(l.ov.uom)) || l.uom;
 const pbBuyQty = (l)=> l.ov ? (Number(l.ov.qty)||0) : (pbMktQty(l)!=null ? pbMktQty(l) : (Number(l.buy_qty)||0));   // 2026-11-23T08:00:00Z: market size
 const pbIsOv = (l)=> !!(l.ov && (imtLc(pbSpec(l))!==imtLc(l.spec) || imtLc(pbUom(l))!==imtLc(l.uom) || Math.abs(pbBuyQty(l)-(Number(l.buy_qty)||0))>1e-9));
+// 2026-12-04T08:00:00Z: line-by-line approval of a Purchase BOM — l.appr = { state:"ok"|"back"|"", by, at, note, round }
+const pbLnSt = (l)=> (l && l.appr && l.appr.state) || "";
+const pbLineLocked = (l)=> pbLnSt(l)==="ok";
+const PB_FLAG_VS = 25;   // a line more than 25% over its Production BOM value is flagged for the approver
+function pbFlagOf(l){ const f = []; const lv = pbLineValue(l), ev = Number(l.est_value)||0;
+  if(ev>0 && (lv-ev)/ev*100>PB_FLAG_VS) f.push("+"+(Math.round((lv-ev)/ev*1000)/10)+"% on the Production BOM");
+  if(pbIsOv(l)) f.push("bought differently from the BOM");
+  if(l.added) f.push("added line \u2014 not in the Production BOM");
+  const qs = pbQuotes(l), ch = pbChosen(l); if(ch && qs[0] && ch.vendor!==qs[0].vendor && l.mode!=="value") f.push("not L1");
+  return f.join(" \u00b7 "); }
 const PB_SHOW_PCT = ["present","approved"];   // the % are shown only once it is presented for approval
 const PB_MAT_LIMIT = 41;                      // material % of the PO value: ≤ 41 green, above red (2026-11-13T12:00:00Z: was 40)
 const pbMatTone = (p)=> p==null ? ["#eeece4","#5c5a50"] : p<=PB_MAT_LIMIT ? ["#d7efe3","#0b5a40"] : ["#fbe3e0","#a3312a"];
@@ -48790,6 +48896,7 @@ function PbModal({ cn, user, onClose }){
   const [ovFor,setOvFor] = useState(null);                 // 2026-11-11T13:00:00Z: line whose "buy as" is being changed
   const [specs,setSpecs] = useState([]); const [uoms,setUoms] = useState([]);
   const [addL,setAddL] = useState(null);   // 2026-11-13T06:00: + Add a line (not in the Production BOM)
+  const [pick,setPick] = useState({}); const [ovOk,setOvOk] = useState(false); const [lbk,setLbk] = useState(null);   // 2026-12-04T08:00:00Z: line-by-line approval
   const pbSaveRef = useRef(null);
   const pbMissSig = lines.filter(l=>l.added && l.add_kind==="missing").map(l=>l.key).join(",");   // 2026-11-23T08:00:00Z
   useEffect(()=>{ if(!pbMissSig) return; pbThDoneMap(cn).then(m=>setLines(ls=>ls.map(l=>l.added && l.add_kind==="missing" ? { ...l, th_done:!!m.get(l.key) } : l))).catch(()=>{}); },[pbMissSig]); const pbGuardMsg = "Purchase BOM "+cn+" — changes not saved";
@@ -48807,6 +48914,10 @@ function PbModal({ cn, user, onClose }){
     if(!g.row && !osStaleGate("pbm", cn)){ onClose && onClose(); return; }   // Build 4: a stale Purchase BOM stops new ones (not the one that clears it)
     const autoBuild = !!g.row && editable && !(g.row.lines||[]).length;   // 2026-11-15T09:30:00Z (refresh build): an empty draft fills itself
     if(!g.row || (rebuild && editable) || autoBuild) ls = await pbBuild(cn, g.row);
+    if(g.row && ((rebuild && editable) || autoBuild)){   // 2026-12-04T08:00:00Z: approved lines stay exactly as approved; a sent-back line keeps its note
+      const keep = new Map((g.row.lines||[]).filter(l=>l.appr).map(l=>[l.key,l]));
+      ls = ls.map(l=>{ const o = keep.get(l.key); return o ? (pbLineLocked(o) ? o : { ...l, appr:o.appr }) : l; });
+      keep.forEach((o,k)=>{ if(pbLineLocked(o) && !ls.some(l=>l.key===k)) ls.push(o); }); }
     setSt({ g, who, pack, packRow:pk.row||null, po, client:(so&&so.customer_name)||"", plan }); setLines(ls); setDirty(!g.row || !!rebuild || (autoBuild && ls.length>0));
   };
   useEffect(()=>{ load(false);
@@ -48827,7 +48938,7 @@ function PbModal({ cn, user, onClose }){
   const issues = lines.map(l=>({ l, why:pbLineIssue(l) })).filter(x=>x.why);
   const setL = (key, patch)=>{ setLines(ls=>ls.map(l=>l.key===key ? { ...l, ...patch } : l)); setDirty(true); };
   const record = (extra)=>{ const t = pbTotals(lines, st.pack);
-    return { contract_number:cn, lines, pack_value:t.pack, stock_value:t.stock, buy_value:t.buy, total:t.total, po_value:st.po.value||null, pct:pbPct(t.job, st.po.value), est_value:t.est||null, to_stock:t.tostock, job_value:t.job, updated_by:W.me, updated_at:new Date().toISOString(), ...(extra||{}) }; };
+    return { contract_number:cn, lines: (extra && extra.status==="endorse") ? lines.map(l=>pbLnSt(l)==="back" ? { ...l, appr:{ state:"", last_back:l.appr } } : l) : lines, pack_value:t.pack, stock_value:t.stock, buy_value:t.buy, total:t.total, po_value:st.po.value||null, pct:pbPct(t.job, st.po.value), est_value:t.est||null, to_stock:t.tostock, job_value:t.job, updated_by:W.me, updated_at:new Date().toISOString(), ...(extra||{}) }; };
   // new rates also go to the line's Vendors sub-form (Material rates)
   const mirror = async()=>{ for(const l of lines){ if(!l.rate_id || pbIsOv(l)) continue; for(const q of (l.quotes||[])){ if(!q._new) continue;   // a changed line never updates the master
       try{ await sb.from("material_rate_vendor_tbl").insert({ rate_id:l.rate_id, material_shape:l.shape, material_spec:l.spec, material_grade:l.grade, uom:l.uom||null, vendor_name:q.vendor,
@@ -48885,26 +48996,62 @@ function PbModal({ cn, user, onClose }){
     await notifyPeople(W.sas, "Purchase BOM "+cn+(st.client?" "+st.client:"")+" for your approval — ₹"+imtMoney(row.total)+(row.pct!=null?" ("+row.pct+"% of PO value)":"")+", endorsed by "+(row.endorsed_by||"")+".", "order_status", { kind:"act", open:{ tab:"pb_approvals" }, group:"pb:"+cn+":approve" });
     await logAudit("UPDATE","purchase_bom_tbl",cn,"Purchase BOM presented to the Super Admin",user?.username||W.me);
     try{ await ospSync([cn], W.me); }catch(e){} await load(false); });
-  const approve = ()=> run("approve", async()=>{
-    if(!W.isAppr){ noPermission("approve the Purchase BOM",{ posts:["managing_director"], roles:["super_admin"] }); return; }
-    const n = prompt("Approve the Purchase BOM of "+cn+": budget ₹"+imtMoney(row.total)+(row.pct!=null?" ("+row.pct+"% of PO value)":"")+".\n\nThe stock lines are set aside for this contract and it moves to PR release.\n\nNote (optional):"); if(n===null) return;
-    // set aside the stock (checked again now)
-    const want = []; (row.lines||[]).forEach(l=>(l.stock_lots||[]).forEach(x=>want.push(x)));
+  // 2026-12-04T08:00:00Z: approval line by line. Approved lines are locked and go to the PR straight away (PO release does not wait);
+  // lines sent back go to the owner once every line is decided; the rest wait in "Approval pending".
+  const overLimit = showPct && pct!=null && pct>PB_MAT_LIMIT;
+  const ovCheck = ()=>{ if(overLimit && !ovOk){ setMsg("Tick \u201cI accept the overrun\u201d first \u2014 material is "+pct+"% of the PO value against the "+PB_MAT_LIMIT+"% limit."); return false; } return true; };
+  const decide = async(nl, what)=>{
+    const now = new Date().toISOString(); const ok = nl.filter(pbLineLocked); const pend = nl.filter(l=>!pbLnSt(l)); const back = nl.filter(l=>pbLnSt(l)==="back");
+    // set aside the stock of the approved lines (checked again now)
+    const want = []; ok.forEach(l=>(l.stock_lots||[]).forEach(x=>want.push(x)));
     if(want.length){ const free = await pbFreeLots(Array.from(new Set(want.map(x=>x.item_id))), cn); const sum = new Map(); want.forEach(x=>sum.set(x.lot_id, imtR((sum.get(x.lot_id)||0)+x.qty,4)));
       const short = [...sum.entries()].filter(([id,q])=>{ const l = free.find(z=>z.id===id); return !l || l.bal < q-1e-6; });
-      if(short.length){ setMsg("Stock has moved since the owner made this Purchase BOM ("+short.length+" tag"+(short.length===1?"":"s")+" no longer free). Send it back so the owner presses Refresh."); return; }
+      if(short.length){ setMsg("Stock has moved since the owner made this Purchase BOM ("+short.length+" tag"+(short.length===1?"":"s")+" no longer free). Send those lines back so the owner presses Refresh."); return false; }
       await pbRelease(cn, W.me, "re-approved");
       const ins = want.map(x=>({ contract_number:cn, pb_id:row.id, item_id:x.item_id, lot_id:x.lot_id, qty:x.qty, rate:x.rate, state:"active", created_by:W.me }));
       const r1 = await sb.from("inv_reserve_tbl").insert(ins); if(r1.error) throw r1.error; }
-    const { error } = await sb.from("purchase_bom_tbl").update({ status:"approved", approved_by:W.me, approved_at:new Date().toISOString(), approve_note:String(n||"").trim()||null, budget_alerts:{}, history:pbHist(row, W.me, "Approved"+(String(n||"").trim()?": "+String(n).trim():"")) }).eq("id",row.id); if(error) throw error;
-    await notifyPeople(Array.from(new Set([W.owner, ...W.pm].filter(Boolean))), "✓ Purchase BOM "+cn+" approved by "+W.me+" — budget ₹"+imtMoney(row.total)+". On to PR release.", "order_status", { kind:"open", open:{ tab:"order_board" }, group:"pb:"+cn+":done" });
-    await logAudit("UPDATE","purchase_bom_tbl",cn,"Purchase BOM approved (Super Admin): budget ₹"+imtMoney(row.total)+", "+want.length+" stock lot line(s) set aside",user?.username||W.me);
-    { const pr = await prMakeFromPb(cn, { ...row, status:"approved" }, W.me, String(n||"").trim());   // 2026-11-14T02:00:00Z: PR build
-      if(pr && pr.err) alert("The Purchase BOM is approved, but the PR could not be made: "+pr.err+"\n\nReport this (Report an issue).");
-      else if(pr && pr.made) appToast(prqLabel(pr.made)+" made — waiting for release by the Stores In Charge / Purchase Manager");
-      else if(pr && pr.amended) appToast(prqLabel(pr.amended)+" (amendment) made — waiting for release"); }
-    try{ await notifDone("pb:"+cn+":approve", W.me); }catch(e){}
-    try{ await ospSync([cn], W.me); }catch(e){} await load(false); });
+    const ovNote = overLimit ? " \u00b7 accepted the material overrun ("+pct+"% against the "+PB_MAT_LIMIT+"% limit)" : "";
+    let patch = {}; const done = !pend.length && !back.length; const goesBack = !pend.length && back.length>0;
+    if(done) patch = { status:"approved", approved_by:W.me, approved_at:now, approve_note:what.note||null, budget_alerts:{} };
+    else if(goesBack) patch = { status:"back", round:(Number(row.round)||1)+1, back_by:W.me, back_at:now, back_from:"super_admin",
+      back_note:back.length+" line"+(back.length===1?"":"s")+" sent back"+(ok.length?" ("+ok.length+" approved)":"")+" \u2014 "+back.map(l=>pbName(l)+": "+((l.appr&&l.appr.note)||"")).join(" | "),
+      endorsed_by:null, endorsed_at:null, endorse_note:null, presented_at:null, presented_by:null, approved_at:null, approved_by:null };
+    const { error } = await sb.from("purchase_bom_tbl").update({ lines:nl, ...patch, history:pbHist(row, W.me, what.hist+ovNote) }).eq("id",row.id); if(error) throw error;
+    if(done) await notifyPeople(Array.from(new Set([W.owner, ...W.pm].filter(Boolean))), "\u2713 Purchase BOM "+cn+" approved by "+W.me+" \u2014 budget \u20b9"+imtMoney(row.total)+". On to PR release.", "order_status", { kind:"open", open:{ tab:"order_board" }, group:"pb:"+cn+":done" });
+    else if(goesBack) await notifyPeople([W.owner].filter(Boolean), "\u21a9 Purchase BOM "+cn+": "+back.length+" line"+(back.length===1?"":"s")+" sent back by "+W.me+(ok.length?" ("+ok.length+" approved \u2014 their PR is made)":"")+": "+back.map(l=>pbName(l)+" \u2014 "+((l.appr&&l.appr.note)||"")).join("; "), "order_status", { kind:"act", open:{ tab:"order_board" }, group:"pb:"+cn+":back" });
+    else if(what.okNow) await notifyPeople(Array.from(new Set([W.owner, ...W.pm].filter(Boolean))), "\u2713 Purchase BOM "+cn+": "+what.okNow+" line"+(what.okNow===1?"":"s")+" approved by "+W.me+" \u2014 the PR is made for them; "+pend.length+" line"+(pend.length===1?"":"s")+" still pending.", "order_status", { kind:"open", open:{ tab:"order_board" }, group:"pb:"+cn+":part" });
+    await logAudit("UPDATE","purchase_bom_tbl",cn,"Purchase BOM: "+what.hist+ovNote+" \u2014 "+ok.length+" approved, "+back.length+" sent back, "+pend.length+" pending",user?.username||W.me);
+    if(ok.length && what.okNow){ const pr = await prMakeFromPb(cn, { ...row, lines:ok, status:"approved" }, W.me, what.note||"");   // the PR carries only the approved lines
+      if(pr && pr.err) alert("The lines are approved, but the PR could not be made: "+pr.err+"\n\nReport this (Report an issue).");
+      else if(pr && pr.made) appToast(prqLabel(pr.made)+" made \u2014 waiting for release by the Stores In Charge / Purchase Manager");
+      else if(pr && pr.amended) appToast(prqLabel(pr.amended)+" (amendment) made \u2014 waiting for release"); }
+    if(done || goesBack){ try{ await notifDone("pb:"+cn+":approve", W.me); }catch(e){} }
+    setPick({}); setLbk(null);
+    try{ await ospSync([cn], W.me); }catch(e){} await load(false); return true;
+  };
+  const approve = ()=> run("approve", async()=>{
+    if(!W.isAppr){ noPermission("approve the Purchase BOM",{ posts:["managing_director"], roles:["super_admin"] }); return; }
+    if(!ovCheck()) return;
+    const rest = (row.lines||[]).filter(l=>!pbLnSt(l)); if(!rest.length){ setMsg("No line is pending."); return; }
+    const fl = rest.filter(pbFlagOf);
+    const n = prompt((fl.length ? "\u26a0 "+fl.length+" flagged line"+(fl.length===1?" is":"s are")+" included: "+fl.slice(0,4).map(pbName).join("; ")+(fl.length>4?" \u2026":"")+"\n\n" : "")+"Approve all "+rest.length+" remaining line"+(rest.length===1?"":"s")+" of the Purchase BOM of "+cn+": budget \u20b9"+imtMoney(row.total)+(row.pct!=null?" ("+row.pct+"% of PO value)":"")+".\n\nThe stock lines are set aside for this contract and the PR is made.\n\nNote (optional):"); if(n===null) return;
+    const now = new Date().toISOString(); const note = String(n||"").trim();
+    const nl = (row.lines||[]).map(l=>pbLnSt(l) ? l : { ...l, appr:{ state:"ok", by:W.me, at:now, round:Number(row.round)||1 } });
+    await decide(nl, { note, hist:"Approved all remaining ("+rest.length+")"+(note?": "+note:""), okNow:rest.length }); });
+  const approveLines = (keys)=> run("lappr", async()=>{
+    if(!W.isAppr){ noPermission("approve the Purchase BOM",{ posts:["managing_director"], roles:["super_admin"] }); return; }
+    keys = keys.filter(k=>{ const l = (row.lines||[]).find(x=>x.key===k); return l && !pbLnSt(l); }); if(!keys.length){ setMsg("Tick the lines to approve."); return; }
+    if(!ovCheck()) return;
+    const now = new Date().toISOString();
+    const nl = (row.lines||[]).map(l=>keys.includes(l.key) ? { ...l, appr:{ state:"ok", by:W.me, at:now, round:Number(row.round)||1 } } : l);
+    await decide(nl, { note:"", hist:"Approved "+keys.length+" line"+(keys.length===1?"":"s")+": "+nl.filter(l=>keys.includes(l.key)).map(pbName).join("; "), okNow:keys.length }); });
+  const backLines = (keys, note)=> run("lback", async()=>{
+    if(!W.isAppr){ noPermission("send lines back",{ posts:["managing_director"], roles:["super_admin"] }); return; }
+    note = String(note||"").trim(); if(note.length<3){ setMsg("Say why the lines go back \u2014 "+(W.owner||"the owner")+" sees the note."); return; }
+    keys = keys.filter(k=>{ const l = (row.lines||[]).find(x=>x.key===k); return l && !pbLnSt(l); }); if(!keys.length) return;
+    const now = new Date().toISOString();
+    const nl = (row.lines||[]).map(l=>keys.includes(l.key) ? { ...l, appr:{ state:"back", by:W.me, at:now, note, round:Number(row.round)||1 } } : l);
+    await decide(nl, { note:"", hist:"Sent back "+keys.length+" line"+(keys.length===1?"":"s")+": "+note, okNow:0 }); });
   const sendBack = ()=> run("back", async()=>{
     const fromPM = status==="endorse"; const fromSA = status==="present" || status==="approved" || status==="endorsed";
     if(fromPM && !(W.isPM || W.isSA || W.isTH)){ noPermission("send the Purchase BOM back",{ posts:["purchase_manager"], roles:["super_admin"] }); return; }
@@ -48931,7 +49078,7 @@ function PbModal({ cn, user, onClose }){
     const ccy = imtT(b.ccy||"INR").toUpperCase(); const fx = ccy==="INR" ? 1 : Number(b.fx)||0; if(!(fx>0)){ alert("Enter the exchange rate (₹ per "+ccy+")."); return; }
     if(!PB_CAME.includes(b.came_by)){ alert("How did the quote come?"); return; }
     let n = 0;
-    setLines(ls=>ls.map(l=>{ const fc = Number((b.rates||{})[l.key])||0; if(!(fc>0)) return l; n++;
+    setLines(ls=>ls.map(l=>{ const fc = Number((b.rates||{})[l.key])||0; if(!(fc>0) || pbLineLocked(l)) return l; n++;
       return { ...l, quotes:[...(l.quotes||[]).filter(x=>x.vendor!==v), { vendor:v, rate:pbR(fc*fx), ccy, fx, rate_fc:fc, came_by:b.came_by, ref:imtT(b.ref), date:b.date||toISODate(new Date()), by:W.me, _new:true }] }; }));
     setDirty(true); setBulk(null); appToast(v+"'s rates entered"); };
   // ---- layout ----
@@ -48939,15 +49086,24 @@ function PbModal({ cn, user, onClose }){
   const td = (c, al, x)=> h("td",{style:{padding:"5px 6px",fontSize:12,verticalAlign:"top",textAlign:al||"left",borderBottom:"1px solid #f0eee8",...(x||{})}},c);
   const money = (v)=> "₹"+imtMoney(v||0);
   const kpi = (t, v, tone)=> h("div",{style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:6,padding:"5px 10px",minWidth:92}}, h("div",{style:{fontSize:10,color:colors.muted}},t), h("div",{style:{fontSize:13.5,fontWeight:700,color:tone||colors.text}},v));
-  const vis = lines.filter(l=> show==="all" || (show==="buy" ? pbBuyQty(l)>1e-9 : show==="issue" ? !!pbLineIssue(l) : l.stock_qty>1e-9));
+  const vis = lines.filter(l=> show==="flag" ? !!pbFlagOf(l) : show==="pend" ? !pbLnSt(l) : show==="all" || (show==="buy" ? pbBuyQty(l)>1e-9 : show==="issue" ? !!pbLineIssue(l) : l.stock_qty>1e-9));
   const pill = (t, tone)=> h("span",{style:{fontSize:11,fontWeight:700,borderRadius:9,padding:"2px 9px",background:tone[0],color:tone[1]}},t);
-  const lineRow = (l, i)=>{
+  const editableTop = editable; const apprMode = status==="present" && W.isAppr;
+  const lineRow = (l, i)=>{ const editable = editableTop && !pbLineLocked(l); const lst = pbLnSt(l); const fl = showPct ? pbFlagOf(l) : "";
     const qs = pbQuotes(l), L1 = qs[0], ch = pbChosen(l), iss = pbLineIssue(l); const buy = (Number(l.buy_qty)||0)>1e-9; const ov = pbIsOv(l);
     const lv = pbLineValue(l), ev = Number(l.est_value)||0, vs = ev>0 ? Math.round((lv-ev)/ev*1000)/10 : null;
     return h(React.Fragment,{key:l.key},
       h("tr",{"data-testid":"pb-line","data-key":l.key,style:{background:iss&&editable?"#fffaf3":"#fff"}},
-        td(i+1,"right",{color:colors.muted}),
-        td(h("div",null, h("b",null,pbName(l)), l.added
+        td(apprMode && !lst ? h("label",{style:{display:"flex",gap:4,alignItems:"center",justifyContent:"flex-end",cursor:"pointer"}}, h("input",{type:"checkbox","data-testid":"pb-pick",checked:!!pick[l.key],onChange:e=>{ const v = e.target.checked; setPick(p=>({ ...p, [l.key]:v })); }}), i+1) : i+1,"right",{color:colors.muted}),
+        td(h("div",null, h("b",null,pbName(l)),
+          fl ? h("div",{"data-testid":"pb-flag",style:{fontSize:10.5,fontWeight:700,color:"#a3312a"}},"\u26a0 "+fl) : null,
+          lst==="ok" ? h("div",{"data-testid":"pb-lok",style:{fontSize:10.5,fontWeight:700,color:"#0b5a40"}},"\u2713 Approved by "+(l.appr.by||"")+(l.appr.at?" \u00b7 "+fmtDMY(l.appr.at):"")+" \u2014 locked") : null,
+          lst==="back" ? h("div",{"data-testid":"pb-lback",style:{fontSize:10.5,fontWeight:700,color:"#a3500b"}},"\u21a9 Sent back by "+(l.appr.by||"")+": "+(l.appr.note||"")) : null,
+          !lst && l.appr && l.appr.last_back ? h("div",{style:{fontSize:10.5,color:colors.muted}},"Earlier sent back: "+(l.appr.last_back.note||"")) : null,
+          apprMode && !lst ? h("div",{style:{display:"flex",gap:4,marginTop:2}},
+            h("button",{"data-testid":"pb-l-ok",disabled:!!busy,onClick:()=>approveLines([l.key]),style:{...btnSmall,fontSize:10.5,padding:"0 7px",color:"#0b5a40",borderColor:"#9fd3b8"}},"\u2713 Approve"),
+            h("button",{"data-testid":"pb-l-back",disabled:!!busy,onClick:()=>setLbk({ keys:[l.key], note:"" }),style:{...btnSmall,fontSize:10.5,padding:"0 7px",color:"#a3312a",borderColor:"#e8a9a3"}},"\u21a9 Send back")) : null,
+          l.added
             ? h("div",{"data-testid":"pb-added",style:{fontSize:10.5,color:"#8a5a00"}}, h("span",{style:{fontWeight:800,background:"#fff2d6",borderRadius:8,padding:"0 6px"}},"ADDED"), " not in the Production BOM · by "+(l.added_by||"")+" · why: ",
                 editable ? h("input",{"data-testid":"pb-add-why-edit",value:l.add_why||"",onChange:e=>setL(l.key,{ add_why:e.target.value }),style:{...inputStyle,padding:"1px 5px",fontSize:11,width:200}}) : h("i",null,l.add_why||"—"),
                 " · ", editable ? h("select",{"data-testid":"pb-add-kind-edit",value:l.add_kind||"",onChange:e=>setL(l.key,{ add_kind:e.target.value }),style:{...inputStyle,padding:"1px 4px",fontSize:11,width:"auto",display:"inline-block",...(l.add_kind?{}:{ borderColor:"#c0262d" })}}, h("option",{value:""},"— what kind? —"), PB_ADD_KINDS.map(([k,t])=>h("option",{key:k,value:k},t)))
@@ -49017,6 +49173,7 @@ function PbModal({ cn, user, onClose }){
     h("datalist",{id:"pb-vendors"}, vendors.map(v=>h("option",{key:v,value:v}))),
     h("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:8}},
       pill(PB_ST[status]||status, PB_TONE[status]||PB_TONE.draft),
+      lines.some(pbLineLocked) && status!=="approved" ? h("span",{"data-testid":"pb-part",style:{fontSize:11,fontWeight:700,borderRadius:9,padding:"2px 9px",background:"#fdf0c8",color:"#7a5a00"}},"Part approved "+lines.filter(pbLineLocked).length+" of "+lines.length) : null,
       flow.map(([t,on],i)=>h("span",{key:i,style:{fontSize:11,color:on?"#0b5a40":colors.mutedLight}},(on?"✓ ":"○ ")+t)),
       row && row.back_note && status==="back" ? h("span",{"data-testid":"pb-back-note",style:{fontSize:11.5,color:"#a3312a"}},"↩ "+(row.back_by||"")+": "+row.back_note) : null,
       row && row.endorse_note ? h("span",{style:{fontSize:11.5,color:"#5b3fa3"}},"Endorsement note: "+row.endorse_note) : null),
@@ -49032,8 +49189,12 @@ function PbModal({ cn, user, onClose }){
       showPct && lines.some(pbIsOv) ? kpi("Lines bought differently", String(lines.filter(pbIsOv).length)+" of "+lines.length, "#8a5a00") : null,
       st.po.miss.length ? h("span",{style:{fontSize:11,color:"#a3312a",alignSelf:"center"}},"PO price missing on Sl "+st.po.miss.join(", ")) : null),
     h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginBottom:6}},
-      h("span",{style:{fontSize:11.5,color:colors.muted}},"Show:"), [["all","All "+lines.length],["buy","To buy "+lines.filter(l=>pbBuyQty(l)>1e-9).length],["stock","From stock "+lines.filter(l=>l.stock_qty>1e-9).length],["issue","Not ready "+issues.length]].map(([k,t])=>h("button",{key:k,onClick:()=>setShow(k),style:{...btnSmall,fontSize:11,padding:"2px 8px",background:show===k?"#2a5a96":"#fff",color:show===k?"#fff":colors.text}},t)),
+      h("span",{style:{fontSize:11.5,color:colors.muted}},"Show:"), [["all","All "+lines.length],["buy","To buy "+lines.filter(l=>pbBuyQty(l)>1e-9).length],["stock","From stock "+lines.filter(l=>l.stock_qty>1e-9).length],["issue","Not ready "+issues.length], ...(showPct ? [["flag","\u26a0 Flagged "+lines.filter(pbFlagOf).length]] : []), ...(status==="present" && lines.some(pbLnSt) ? [["pend","Pending "+lines.filter(l=>!pbLnSt(l)).length]] : [])].map(([k,t])=>h("button",{key:k,onClick:()=>setShow(k),style:{...btnSmall,fontSize:11,padding:"2px 8px",background:show===k?"#2a5a96":"#fff",color:show===k?"#fff":colors.text}},t)),
       h("span",{style:{flex:1}}),
+      apprMode ? h("span",{"data-testid":"pb-pick-n",style:{fontSize:11.5,color:colors.muted}}, Object.keys(pick).filter(k=>pick[k]).length+" ticked") : null,
+      apprMode ? h("button",{"data-testid":"pb-pick-all",onClick:()=>{ const vk = vis.filter(l=>!pbLnSt(l)).map(l=>l.key); const all = vk.length && vk.every(k=>pick[k]); const o = { ...pick }; vk.forEach(k=>{ o[k] = !all; }); setPick(o); },style:{...btnSmall,fontSize:11.5}},"Tick all shown") : null,
+      apprMode ? h("button",{"data-testid":"pb-appr-sel",disabled:!!busy || !Object.keys(pick).some(k=>pick[k]),onClick:()=>approveLines(Object.keys(pick).filter(k=>pick[k])),style:{...btnSmall,fontSize:11.5,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c"}},"\u2713 Approve ticked") : null,
+      apprMode ? h("button",{"data-testid":"pb-back-sel",disabled:!!busy || !Object.keys(pick).some(k=>pick[k]),onClick:()=>setLbk({ keys:Object.keys(pick).filter(k=>pick[k]), note:"" }),style:{...btnSmall,fontSize:11.5,color:"#a3312a",borderColor:"#e8a9a3"}},"\u21a9 Send back ticked\u2026") : null,
       editable ? h("button",{"data-testid":"pb-addline",onClick:()=>setAddL(addL ? null : { from:"masters", shape:"", spec:"", grade:"", size:"", qty:"", uom:"", why:"" }),style:{...btnSmall,fontSize:11.5,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c"}},"+ Add a line") : null,
       h("button",{"data-testid":"pb-pdf",onClick:()=>pbPdf(cn, st, lines, row, T),title:"The Purchase BOM as a PDF — opens in the preview",style:{...btnSmall,fontSize:11.5}},"📄 PDF"),
       h("button",{"data-testid":"pb-xls",onClick:()=>pbXls(cn, st, lines, row, T),title:"An Excel copy for review (Lines · Vendor rates · History)",style:{...btnSmall,fontSize:11.5}},"⬇ Excel"),
@@ -49066,12 +49227,24 @@ function PbModal({ cn, user, onClose }){
           h("tr",{style:{background:"#f6fbf8"}}, td(""), td(h("b",null,"📦 Packing — the contract's packing box"+(st.packRow&&st.packRow.packing?" ("+st.packRow.packing+")":""))), td(""), td(""), td(""), td(""), td(st.packRow ? "" : h("span",{style:{color:"#a3312a"}},"Not set — the Technical Head sets it on the Order Acceptance (📦 Packing)")), td(""), td(h("b",null,money(T.pack)),"right"), showPct ? td("") : null, showPct ? td("") : null, td("")))))
       : h("div",{style:{padding:16,color:colors.muted}},"The Production BOM of "+cn+" has no material lines yet."),
     msg ? h("div",{"data-testid":"pb-msg",style:{color:"#a3312a",fontSize:12.5,marginTop:8}},msg) : null,
+    lbk ? h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.45)",zIndex:1650,display:"flex",alignItems:"center",justifyContent:"center"}},
+      h("div",{"data-testid":"pb-lback-modal",style:{background:"#fff",borderRadius:10,padding:"16px 20px",width:560,maxWidth:"calc(96vw / var(--uiz,1))"}},
+        h("div",{style:{fontWeight:700,fontSize:14.5,marginBottom:6}},"Send back "+lbk.keys.length+" line"+(lbk.keys.length===1?"":"s")+" to "+(W.owner||"the owner")),
+        h("div",{style:{fontSize:12,marginBottom:8,maxHeight:160,overflow:"auto"}}, lbk.keys.map(k=>{ const l = lines.find(x=>x.key===k); return l ? h("div",{key:k},"\u2022 "+pbName(l)+(pbFlagOf(l)?"  \u26a0 "+pbFlagOf(l):"")) : null; })),
+        h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:3}},"Why (required) \u2014 "+(W.owner||"the owner")+" sees it on each line:"),
+        h("textarea",{"data-testid":"pb-lback-note",rows:3,value:lbk.note,onChange:e=>setLbk({ ...lbk, note:e.target.value }),placeholder:"e.g. Nut rate \u20b9185 against \u20b9200/kg in the BOM \u2014 get a second quote",style:{...inputStyle,width:"100%",fontFamily:"inherit"}}),
+        h("div",{style:{fontSize:11,color:colors.muted,marginTop:6}},"The other lines are not touched. Once every line is decided, the sent-back lines go to "+(W.owner||"the owner")+" for round "+((Number(row&&row.round)||1)+1)+"; approved lines stay approved."),
+        h("div",{style:{display:"flex",gap:8,justifyContent:"flex-end",marginTop:10}},
+          h("button",{onClick:()=>setLbk(null),style:btnSmall},"Cancel"),
+          h("button",{"data-testid":"pb-lback-ok",disabled:!!busy,onClick:()=>backLines(lbk.keys, lbk.note),style:{...btnSmall,color:"#fff",background:"#a3312a",borderColor:"#a3312a"}},"\u21a9 Send back")))) : null,
     h("div",{style:{display:"flex",gap:8,justifyContent:"flex-end",flexWrap:"wrap",marginTop:12}},
       editable ? h("button",{"data-testid":"pb-save",disabled:!!busy,onClick:doSave,style:btnSmall},busy==="save"?"Saving…":"Save"+(dirty?" *":"")) : null,
       editable ? h("button",{"data-testid":"pb-send",disabled:!!busy,onClick:sendEndorse,style:{...btnSmall,background:"#2a5a96",color:"#fff",borderColor:"#2a5a96"}},"Send for endorsement ▸") : null,
       status==="endorse" && (W.isPM||W.isSA||(W.isTH && row && row.sent_by!==W.me)) ? h("button",{"data-testid":"pb-endorse",disabled:!!busy,onClick:endorse,style:{...btnSmall,background:"#5b3fa3",color:"#fff",borderColor:"#5b3fa3"}},"Endorse ▸") : null,
       status==="endorsed" && (W.isOwner||W.isPM||W.isSA||W.isTH) ? h("button",{"data-testid":"pb-present",disabled:!!busy,onClick:present,style:{...btnSmall,background:"#5b3fa3",color:"#fff",borderColor:"#5b3fa3"}},"Present to Super Admin ▸") : null,
-      status==="present" && W.isAppr ? h("button",{"data-testid":"pb-approve",disabled:!!busy,onClick:approve,style:{...btnSmall,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c"}},"Approve ✓") : null,
+      apprMode && overLimit ? h("label",{"data-testid":"pb-overrun",style:{display:"flex",gap:6,alignItems:"center",fontSize:12,fontWeight:700,color:"#a3312a",background:"#fde3e3",borderRadius:6,padding:"3px 9px",cursor:"pointer"}},
+        h("input",{type:"checkbox","data-testid":"pb-overrun-ok",checked:ovOk,onChange:e=>setOvOk(e.target.checked)}), "I accept the overrun ("+pct+"% of the PO value against the "+PB_MAT_LIMIT+"% limit)") : null,
+      status==="present" && W.isAppr ? h("button",{"data-testid":"pb-approve",disabled:!!busy || !lines.some(l=>!pbLnSt(l)),onClick:approve,style:{...btnSmall,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c"}},lines.some(pbLnSt) ? "\u2713\u2713 Approve all remaining" : "\u2713\u2713 Approve all") : null,
       (status==="endorse" && (W.isPM||W.isSA||W.isTH)) || (["endorsed","present","approved"].includes(status) && W.isAppr) ? h("button",{"data-testid":"pb-back",disabled:!!busy,onClick:sendBack,style:{...btnSmall,color:"#a3312a"}},"Send back…") : null,
       !editable && ["draft","back"].includes(status) ? h("span",{style:{fontSize:11.5,color:colors.muted,alignSelf:"center"}},"Only "+(W.owner||"the purchase owner")+" (or the Purchase Manager / a Super Admin) makes it.") : null),
     bulk ? h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.45)",zIndex:1600,display:"flex",alignItems:"center",justifyContent:"center"}},
@@ -49084,7 +49257,7 @@ function PbModal({ cn, user, onClose }){
           h("input",{type:"date",value:bulk.date,onChange:e=>setBulk({ ...bulk, date:e.target.value }),style:{...inputStyle,width:140}}),
           h("select",{value:bulk.ccy,onChange:e=>setBulk({ ...bulk, ccy:e.target.value }),style:{...inputStyle,width:80}}, ["INR","USD","EUR","GBP","AED"].map(c=>h("option",{key:c,value:c},c))),
           bulk.ccy!=="INR" ? h("input",{type:"number",value:bulk.fx,onChange:e=>setBulk({ ...bulk, fx:e.target.value }),placeholder:"₹ per "+bulk.ccy,style:{...inputStyle,width:100}}) : null),
-        h("table",{style:{width:"100%",borderCollapse:"collapse"}}, h("tbody",null, lines.filter(l=>pbBuyQty(l)>1e-9 && l.mode!=="value").map(l=>h("tr",{key:l.key},
+        h("table",{style:{width:"100%",borderCollapse:"collapse"}}, h("tbody",null, lines.filter(l=>pbBuyQty(l)>1e-9 && l.mode!=="value" && !pbLineLocked(l)).map(l=>h("tr",{key:l.key},
           td(pbName(l)), td(imtQ(pbBuyQty(l))+" "+(pbUom(l)||""),"right"),
           td(h("input",{"data-testid":"pb-bulk-rate",type:"number",value:(bulk.rates||{})[l.key]||"",onChange:e=>setBulk({ ...bulk, rates:{ ...(bulk.rates||{}), [l.key]:e.target.value } }),placeholder:(bulk.ccy||"INR")+" per "+(pbUom(l)||"unit"),style:{...inputStyle,padding:"2px 6px",width:130}}),"right"))))),
         h("div",{style:{display:"flex",gap:8,justifyContent:"flex-end",marginTop:10}},
@@ -76505,7 +76678,8 @@ function DocControlScreen({ user, company, initialPanel, onOpenContract, onOpenT
   const holdTag = (it)=> it.hold ? tag(holdLabel(it.hold), docHoldTag(it.hold), "h") : null;
   const reviewLink = (it)=> it.doc && it.doc.review_link && !(it.last && it.last.link) ? h("a",{href:it.doc.review_link,target:"_blank",rel:"noopener noreferrer",title:"Open in OneDrive (link given when the card was added in review)",onClick:e=>e.stopPropagation(),
     style:{fontSize:10.5,fontWeight:700,color:"#2a6db0",background:"#e6f1fb",borderRadius:6,padding:"1px 6px",whiteSpace:"nowrap",textDecoration:"none"}},"🔗 OneDrive") : null;   // 183
-  const latestLink = (it)=> !(it.last && it.last.link) ? reviewLink(it) : it.last && it.last.link ? h("a",{href:it.last.link,target:"_blank",rel:"noopener noreferrer",title:"Open the latest file: Rev "+it.last.rev_number+" "+it.last.direction,onClick:e=>e.stopPropagation(),
+  const latestLink = (it)=> h(React.Fragment,null, latestLink0(it), " ", h(DocCodeChips,{ revs:[...(it.revs||[])].reverse(), infoOnly:!!it.infoOnly, size:10 }));   // 2026-12-04T08:00:00Z: the client's code beside the file link
+  const latestLink0 = (it)=> !(it.last && it.last.link) ? reviewLink(it) : it.last && it.last.link ? h("a",{href:it.last.link,target:"_blank",rel:"noopener noreferrer",title:"Open the latest file: Rev "+it.last.rev_number+" "+it.last.direction,onClick:e=>e.stopPropagation(),
     style:{fontSize:10.5,fontWeight:700,color:"#2a6db0",background:"#e6f1fb",borderRadius:6,padding:"1px 6px",whiteSpace:"nowrap",textDecoration:"none"}},"🔗 R"+it.last.rev_number+"·"+it.last.direction) : null;
   // 2026-11-11T05:30:00Z: the owner is a chip; a click opens the owner pop-up with ALL active employees (every department)
   const openOwner = (it)=>{ setOw({ key:it.key, q:"", sel:"", due:"", why:"", note:"" }); setPanel({ kind:"owner", key:it.key }); };
@@ -76796,7 +76970,8 @@ function DocControlScreen({ user, company, initialPanel, onOpenContract, onOpenT
       const body = [];
       docs.forEach(it=>{ const L = hxList(it);
         const now = client ? (it.last ? hxSt({status:it.status}) : "To be submitted") : (L.label||"");
-        body.push([{ content: it.name+(it.no?"   \u00b7   "+docItNo(it,true):"")+"   \u00b7   Now: "+now+(client ? "" : (it.owner?"   \u00b7   Owner "+it.owner:"")+(it.hold?"   \u00b7   "+holdLabel(it.hold):"")), colSpan:cols.length, styles:{ fontStyle:"bold", fillColor:[234,240,248], textColor:[29,61,110] } }]);
+        { const cc = docClientCode([...(it.revs||[])].reverse(), !!it.infoOnly); it = { ...it, _cc:"   \u00b7   Client code: "+cc.label+(cc.awaiting?" ("+cc.awaiting+")":"") }; }
+        body.push([{ content: it.name+(it.no?"   \u00b7   "+docItNo(it,true):"")+it._cc+"   \u00b7   Now: "+now+(client ? "" : (it.owner?"   \u00b7   Owner "+it.owner:"")+(it.hold?"   \u00b7   "+holdLabel(it.hold):"")), colSpan:cols.length, styles:{ fontStyle:"bold", fillColor:[234,240,248], textColor:[29,61,110] } }]);
         const rs = chx.newest ? [...it.revs].reverse() : it.revs;
         if(!rs.length) body.push([{ content:"No revision yet \u2014 "+(it.kind==="req"?"requested, not yet submitted":"not yet sent"), colSpan:cols.length, styles:{ textColor:[120,120,110], fontStyle:"italic" } }]);
         rs.forEach(r=>{ const row = ["R"+r.rev_number, hxDir(r), r.changed_at?fmtDMY(r.changed_at):"", hxSt(r), hxWhy(r, client)]; if(!client) row.push(r.changed_by||""); body.push(row); }); });
@@ -76844,6 +77019,7 @@ function DocControlScreen({ user, company, initialPanel, onOpenContract, onOpenT
             h("span",null,shut?"\u25b8":"\u25be"), h("b",{style:{fontSize:13}},it.name),
             h("span",{style:{fontFamily:"monospace",fontSize:11.5,color:colors.muted}},docItNo(it,true)||"no number yet"),
             h("span",{style:{fontSize:10.5,fontWeight:700,borderRadius:6,padding:"1px 7px",background:L.bg||"#eef3f8",color:L.color||"#2a6fb0"}},L.label||it.status||""),
+            h(DocCodeChips,{ revs:[...(it.revs||[])].reverse(), infoOnly:!!it.infoOnly }),
             it.last ? h("span",{style:{fontSize:11,color:"#2a6db0",fontWeight:700}},"Rev "+it.last.rev_number) : null,
             h("span",{style:{fontSize:11,color:colors.muted}},"\ud83d\udc64 "+(it.owner||"Unassigned")+" \u00b7 "+it.revs.length+" entr"+(it.revs.length===1?"y":"ies")),
             h("span",{onClick:e=>{ e.stopPropagation(); setPanel({ kind:"hist", key:it.key, back:{ kind:"cthist", ct:c } }); },style:{marginLeft:"auto",fontSize:11,color:"#0f7a5c",fontWeight:700,cursor:"pointer"}},"Card detail \u2192")),
@@ -76903,6 +77079,8 @@ function DocControlScreen({ user, company, initialPanel, onOpenContract, onOpenT
       h("div",{key:"b",style:{display:"flex",gap:8,marginTop:12,flexWrap:"wrap",alignItems:"center"}},
         canTouch(it) ? h("button",{style:{...btnSmall,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c",fontWeight:700},onClick:()=>startMove(it, it.list)},it.list==="confirm"?"Set status":"+ Add revision") : null,
         onOpenContract && it.so && it.so.contract_number ? h("button",{style:btnSmall,onClick:()=>onOpenContract(it.so)},"Open in contract →") : null,
+        h("button",{"data-testid":"hist-pdf-one",style:btnSmall,onClick:()=>ctHistPdf(it.ct, [it], false),title:"This document's history as a PDF (preview first)"},"📄 PDF"),
+        it.ct ? h("button",{"data-testid":"hist-all-ct",style:{...btnSmall,fontWeight:700,color:"#5b3f8f",borderColor:"#d6c8ef",background:"#f3eefb"},onClick:()=>openCtHist(it.ct),title:"Every document of this contract"},"📜 All documents of "+it.ct) : null,
         h("span",{style:{fontSize:11,color:colors.mutedLight}},"Each revision keeps its own file link; the 🔗 on the card opens the newest."))
     ], close);
   };
@@ -113652,16 +113830,170 @@ const HRP_MONEY2 = new Set(["rate","_hourly","earned_gross","ot_pay","incentive"
 const hrpCv = (l, k, cfg)=> k==="_hourly" ? Math.round(hrpN(l.rate)/(Math.max(1,hrpN(l.wd))*cfg.ot.std_h)*100)/100 : l[k];
 function hrpSetPill(k, on, n, st, onClick){ return h("button",{key:k,"data-testid":"hrp-set-"+k,onClick,style:{border:"2px solid "+(on?HR3_G.g7:HR3_G.line),background:on?HR3_G.g7:"#fff",color:on?"#fff":HR3_G.g8,borderRadius:10,padding:"8px 14px",fontWeight:700,fontSize:13.5,cursor:"pointer",display:"inline-flex",gap:8,alignItems:"center"}},
   (HRP_SETS.find(x=>x[0]===k)||[k,k])[1], h("span",{style:{fontSize:11,fontWeight:600,background:on?"#ffffff33":"#eef3ef",borderRadius:9,padding:"1px 7px"}}, n+" · "+(st||"not prepared"))); }
+// ===================== 2026-12-04T09:00:00Z BUILD B: PDF + Excel on every pay-run tab · Download all · table views =====================
+// One way for every tab: a "builder" turns what is on screen (set, month, employee filter, view) into sections of rows.
+// The same rows go to the PDF (preview first) and to the Excel (real numbers, header row frozen, filters on, live SUM totals).
+// Nothing is stored — the files read the same pay lines / attendance the screen reads.
+const HRPX_VIEWS = { sheet:"Sheet", weeks:"Weekly hours", reg:"Attendance register / time sheet", calc:"Computation", law:"As per law" };
+function hrpxSec(head, rows, o){ return Object.assign({ head, rows, money:new Set(), sum:new Set() }, o||{}); }
+const hrpxIdx = (head, names)=> new Set(head.map((t,i)=>names.includes(t)?i:-1).filter(i=>i>=0));
+// drop number columns that are 0 / blank for every row (keeps the table views tight); the columns in "keep" always stay
+function hrpxTrim(sec, keep){ const k = new Set(keep||[]); const drop = sec.head.map((t,i)=>{ if(k.has(t)) return false; const vals = sec.rows.map(r=>r[i]); return vals.every(v=>v==="" || v==null || (typeof v==="number" && !v)); });
+  const pick = (arr)=>arr.filter((_,i)=>!drop[i]); const map = []; sec.head.forEach((_,i)=>{ if(!drop[i]) map.push(i); });
+  const re = (S)=> new Set(map.map((oi,ni)=>S.has(oi)?ni:-1).filter(i=>i>=0));
+  return { ...sec, head:pick(sec.head), rows:sec.rows.map(pick), money:re(sec.money), sum:re(sec.sum) }; }
+// ---- the sheet (Wages / Salary / Remuneration) ----
+function hrpxSheet(LW, setK, cfg, COLS){
+  const head = COLS.map(c=>c[1]); const rows = LW.map(l=>COLS.map(([k])=> k==="employee_name"||k==="staff_category" ? (l[k]||"")+(k==="employee_name"&&l.hold?" (HOLD)":"") : hrpN(hrpCv(l,k,cfg))));
+  const money = new Set(COLS.map(([k],i)=>HRP_MONEY2.has(k)?i:-1).filter(i=>i>=0));
+  const sum = new Set(COLS.map(([k],i)=>k!=="employee_name"&&k!=="staff_category"&&k!=="rate"&&k!=="_hourly"&&k!=="wd"?i:-1).filter(i=>i>=0));
+  const xHead = head.concat(["Basic","SA","HRA","PF wages","ESI wages","Hold","Remarks"]);
+  const xRows = LW.map((l,j)=>rows[j].concat([hrpN(l.basic),hrpN(l.sa),hrpN(l.hra),hrpN(l.pf_wages),hrpN(l.esi_wages),l.hold?"HOLD":"",l.remarks||""]));
+  const xMoney = new Set([...money, head.length, head.length+1, head.length+2, head.length+3, head.length+4]); const xSum = new Set([...sum, head.length, head.length+1, head.length+2, head.length+3, head.length+4]);
+  const title = (setK==="wages"?"WAGES SHEET":setK==="salary"?"SALARY SHEET":"DIRECTORS' REMUNERATION");
+  return { kind:"sheet", title, sheet:setK==="wages"?"Wages sheet":setK==="salary"?"Salary sheet":"Remuneration sheet", pdf:[hrpxSec(head, rows, { money, sum, total:true })], xl:[hrpxSec(xHead, xRows, { money:xMoney, sum:xSum, total:true })] };
+}
+// ---- weekly hours: 1. as is (week by week) · 2. table (one row per worker) ----
+function hrpxWeeks(LW, mode){
+  const W = LW.filter(l=>l.pay_type==="wages");
+  if(mode==="tab"){
+    const labels = ((W.find(l=>(l.weeks||[]).length)||{}).weeks||[]).map(w=>w.label);
+    const head = ["Worker"]; labels.forEach(lb=>head.push(lb+" Std", lb+" Worked", lb+" OT")); head.push("Total Std","Total Worked","Total OT");
+    const rows = W.map(l=>{ const r = [l.employee_name]; labels.forEach((lb,i)=>{ const w = (l.weeks||[]).find(x=>x.label===lb) || (l.weeks||[])[i] || {}; r.push(hrpN(w.std), w.hours==null?"":hrpN(w.hours), hrpN(w.ot)); }); r.push(hrpN(l.std_hours), hrpN(l.worked_hours), hrpN(l.ot_hours)); return r; });
+    const sum = new Set(head.map((_,i)=>i).filter(i=>i>0)); const sec = hrpxSec(head, rows, { sum, total:true });
+    return { kind:"weeks_tab", title:"WEEKLY HOURS — TABLE (ONE ROW PER WORKER)", sheet:"Weekly hours (table)", pdf:[sec], xl:[sec] };
+  }
+  const head = ["Worker","Week","Working days","Std h","Hours worked","Paid leave / comp off","Comp off","LOP days","Holiday forfeit","OT h","Short h"];
+  const rows = []; W.forEach(l=>(l.weeks||[]).forEach(w=>rows.push([l.employee_name, w.label, hrpN(w.wdays), hrpN(w.std), w.hours==null?"":hrpN(w.hours), hrpN(w.leave), hrpN(w.co), hrpN(w.absent), hrpN(w.forfeit), hrpN(w.ot), hrpN(w.short)])));
+  const sec = hrpxSec(head, rows, { sum:new Set([3,4,5,6,7,8,9,10]), total:true });
+  return { kind:"weeks", title:"WEEKLY HOURS — WEEK BY WEEK (MON–SUN)", sheet:"Weekly hours", pdf:[sec], xl:[sec] };
+}
+// ---- attendance register / time sheet (same reading as the screen: the Month grid, one source) ----
+async function hrpxRegData(month){ const last = hrpDaysOf(month).slice(-1)[0];
+  const [{ data: marks }, hr] = await Promise.all([ sb.from("att_mark_tbl").select("employee_name,day,status,in_t,out_t,hours,reason").gte("day",month+"-01").lte("day",last), sb.from("cal_holiday_tbl").select("holiday_date").eq("status","Approved").gte("holiday_date",month+"-01").lte("holiday_date",last).then(r=>r,()=>({ data:[] })) ]);
+  return { marks:marks||[], hol:new Set(((hr&&hr.data)||[]).map(x=>String(x.holiday_date).slice(0,10))) }; }
+function hrpxReg(lines, marks, hol, month, setK){
+  const days = hrpDaysOf(month); const wk = setK==="wages"; const by = {}; (marks||[]).forEach(m=>{ (by[m.employee_name] = by[m.employee_name]||{})[String(m.day).slice(0,10)] = m; });
+  const names = lines.map(l=>l.employee_name);
+  const inpOf = (n)=> ((lines.find(l=>l.employee_name===n)||{}).inp)||{};
+  const tagOf = (n, d)=>{ if(!wk) return ""; const I = inpOf(n); if((I.co_days||[]).includes(d)) return "CO"; if((I.abs_leave||[]).includes(d)) return "L·bal"; if((I.co_src||[]).includes(d)) return "↗CO"; return ""; };
+  const hx = (m)=>{ const v = hr2MarkHrs(m); return v==null ? "" : v; };
+  const sum = (n)=>{ const M = by[n]||{}; let P=0, Lv=0, Hd=0, hrs=0; days.forEach(d=>{ const m = M[d]; if(!m) return; if(m.status==="P"||m.status==="M"||(wk && m.in_t)){ P++; hrs += hrpN(hr2MarkHrs(m)); } if(m.status==="L") Lv++; if(m.status==="H") Hd++; }); return { P, Lv, Hd, hrs:Math.round(hrs*100)/100 }; };
+  const blank = (n, d)=>{ const tg = tagOf(n, d); return tg && tg!=="↗CO" ? tg : (hrpDow(d)===0 ? "S" : hol.has(d) ? "HOL" : ""); };
+  const txt = (m, d, n, sep)=>{ const tg = tagOf(n, d); if(!m) return blank(n, d); if(wk && (m.status==="P"||m.status==="M"||m.in_t)) return (m.in_t||"")+sep+(m.out_t||"")+sep+hx(m)+(tg==="↗CO"?sep+"CO":""); return tg && tg!=="↗CO" ? m.status+"→"+tg : m.status; };
+  const dl = (d)=>d.slice(8)+" "+["Su","Mo","Tu","We","Th","Fr","Sa"][hrpDow(d)];
+  const tail = wk ? ["Present","Leave","Half day","Hours"] : ["Present","Leave","Half day"];
+  const tv = (S)=> wk ? [S.P, S.Lv, S.Hd, S.hrs] : [S.P, S.Lv, S.Hd];
+  const xHead = ["Employee", ...days.map(dl), ...tail]; const n0 = 1+days.length;
+  const xRows = names.map(n=>{ const M = by[n]||{}; return [n, ...days.map(d=>txt(M[d], d, n, "–").replace(/–([^–]*)–/, "–$1 ")), ...tv(sum(n))]; });
+  const pHead = ["Employee", ...days.map(d=>d.slice(8)), "P","L","H", ...(wk?["Hrs"]:[])];
+  const pRows = names.map(n=>{ const M = by[n]||{}; return [n, ...days.map(d=>txt(M[d], d, n, "\n")), ...tv(sum(n))]; });
+  const tSum = new Set(tail.map((_,i)=>n0+i));
+  const daily = hrpxSec(["Employee","Date","Status","IN","OUT","Hours","Reason"], names.flatMap(n=>days.filter(d=>(by[n]||{})[d]).map(d=>{ const m = by[n][d]; const v = hx(m); return [n, d, m.status, m.in_t||"", m.out_t||"", v===""?"":hrpN(v), m.reason||""]; })), { sum:new Set([5]), total:true, sheet:"Day by day" });
+  const title = wk ? "TIME SHEET — WORKERS" : setK==="salary" ? "ATTENDANCE REGISTER — STAFF" : "ATTENDANCE REGISTER — DIRECTORS";
+  return { kind:"reg", title, sheet:wk?"Time sheet":"Attendance register", wide:true,
+    pdf:[hrpxSec(pHead, pRows, { sum:tSum, total:true, style:{ fontSize:wk?5.5:7, cellPadding:0.8, halign:"center" }, colStyles:{ 0:{ halign:"left", cellWidth:34 } } })],
+    xl:[hrpxSec(xHead, xRows, { sum:tSum, total:true }), daily],
+    note:"S Sunday · HOL paid holiday · CO comp off (absent day covered by a Sunday / holiday worked) · L·bal absent day taken from the leave balance · hours exact to the minute (OUT − IN − 30 min lunch)." };
+}
+// ---- computation: 1. as is (step by step, each person) · 2. table (one row per employee) ----
+const hrpxAmt = (s)=>{ const t = String(s||""); const neg = /^[−-]/.test(t.trim()); const n = Number(t.replace(/[^0-9.]/g,"")); return t.replace(/[^0-9.]/g,"")==="" ? t : (neg?-n:n); };
+function hrpxCalc(LW, cfg, mode){
+  if(mode==="tab"){
+    const wk = LW.some(l=>l.pay_type==="wages");
+    const C = wk ? [["Employee",l=>l.employee_name],["Category",l=>l.staff_category||""],["Rate / month",l=>hrpN(l.rate),1],["Working days",l=>hrpN(l.wd)],["Rate / hr",l=>Math.round(hrpN(l.rate)/(Math.max(1,hrpN(l.wd))*cfg.ot.std_h)*100)/100,1],
+        ["Days worked",l=>hrpN((l.inp||{}).worked_days),0,1],["Std h",l=>hrpN(l.std_hours),0,1],["Worked h",l=>hrpN(l.worked_hours),0,1],["OT h",l=>hrpN(l.ot_hours),0,1],["Paid leave",l=>hrpN(l.leave_days),0,1],["Comp off",l=>((l.inp||{}).co_days||[]).length,0,1],
+        ["LOP days",l=>hrpN(l.lop_days),0,1],["Paid days",l=>hrpN(l.paid_days),0,1],["Std wages",l=>hrpN(l.earned_gross),1,1],["OT wages",l=>hrpN(l.ot_pay),1,1]]
+      : [["Employee",l=>l.employee_name],["Category",l=>l.staff_category||""],["Rate / month",l=>hrpN(l.rate),1],["Working days",l=>hrpN(l.wd)],["Rate / day",l=>Math.round(hrpN(l.rate)/Math.max(1,hrpN(l.wd))*100)/100,1],
+        ["Paid leave",l=>hrpN(l.leave_days),0,1],["LOP days",l=>hrpN(l.lop_days),0,1],["Paid days",l=>hrpN(l.paid_days),0,1],["Earned",l=>hrpN(l.earned_gross),1,1]];
+    C.push(["Incentive",l=>hrpN(l.incentive),1,1],["Mgmt incentive",l=>hrpN(l.mgmt_inc),1,1],["Other earnings",l=>hrpN(l.other_earn),1,1],["Gross",l=>hrpN(l.gross_pay),1,1],["EPF",l=>hrpN(l.epf_ee),1,1],["ESI",l=>hrpN(l.esi_ee),1,1],["PT",l=>hrpN(l.pt),1,1],["LWF",l=>hrpN(l.lwf_ee),1,1],["TDS",l=>hrpN(l.tds),1,1],["Advance",l=>hrpN(l.advance_ded),1,1],["Other deductions",l=>hrpN(l.other_ded),1,1],["Net pay",l=>hrpN(l.net),1,1]);
+    const head = C.map(c=>c[0]); const rows = LW.map(l=>C.map(c=>c[1](l)));
+    const sec = hrpxTrim(hrpxSec(head, rows, { money:new Set(C.map((c,i)=>c[2]?i:-1).filter(i=>i>=0)), sum:new Set(C.map((c,i)=>c[3]?i:-1).filter(i=>i>=0)), total:true }), ["Employee","Rate / month","Working days","Gross","Net pay"]);
+    return { kind:"calc_tab", title:"PAY COMPUTATION — TABLE (ONE ROW PER EMPLOYEE) — READ ONLY", sheet:"Computation (table)", pdf:[sec], xl:[sec] };
+  }
+  const pdf = [], flat = [];
+  LW.forEach((l,j)=>{ const C = hrpCompLines(l, cfg); const wk = l.pay_type==="wages";
+    if(wk && (l.weeks||[]).length) pdf.push(hrpxSec(["Week","Working days","Std h","Hours worked","Paid leave","LOP days","Holiday forfeit","OT h","Short h"], l.weeks.map(w=>[w.label, hrpN(w.wdays), hrpN(w.std), w.hours==null?"—":hrpN(w.hours), hrpN(w.leave)||"", hrpN(w.absent)||"", hrpN(w.forfeit)||"", hrpN(w.ot)||"", hrpN(w.short)||""]), { sub:l.employee_name+(l.staff_category?" · "+l.staff_category:""), pageBreak:j>0, style:{ fontSize:8 } }));
+    pdf.push(hrpxSec(["Line","How","Amount"], C, { sub: wk && (l.weeks||[]).length ? null : l.employee_name+(l.staff_category?" · "+l.staff_category:""), pageBreak: j>0 && !(wk && (l.weeks||[]).length), bold:/^(GROSS|NET PAY)$/, colStyles:{ 2:{ halign:"right" } }, style:{ fontSize:9 } }));
+    C.forEach(r=>flat.push([l.employee_name, r[0], r[1], hrpxAmt(r[2])])); });
+  return { kind:"calc", title:"PAY COMPUTATION — STEP BY STEP — READ ONLY", sheet:"Computation (step by step)", portrait:true, pdf, xl:[hrpxSec(["Employee","Line","How","Amount"], flat, { autoW:[28,26,70,16] })] };
+}
+// ---- as per law (Super Admin) ----
+function hrpxLaw(LW, cfg){ const W = LW.filter(l=>l.pay_type==="wages");
+  const head = ["Worker","OT h","Company ₹/h ×"+cfg.ot.mult,"OT paid","Law ₹/h ×"+cfg.ot.legal_mult,"OT by law","Short (+) / over (−)"];
+  const rows = W.map(l=>{ const L = l.legal||{}; return [l.employee_name, hrpN(l.ot_hours), hrpN(L.hourly), hrpN(L.ot_paid), hrpN(L.legal_hourly), hrpN(L.ot_legal), hrpN(L.diff)]; });
+  const sec = hrpxSec(head, rows, { money:new Set([2,3,4,5,6]), sum:new Set([1,3,5,6]), total:true });
+  return { kind:"law", title:"OT AS PER LAW — COMPARISON (SUPER ADMIN)", sheet:"As per law", pdf:[sec], xl:[sec],
+    note:"Comparison only. The company pays weekly OT at "+cfg.ot.mult+"× of the full rate per hour. The law (OSH Code) asks "+cfg.ot.legal_mult+"× the ordinary rate of wages (Basic + SA) per hour, and at most "+cfg.ot.q_cap+" OT hours a quarter. Recorded hours are never changed." }; }
+// ---- writers ----
+const hrpxFmt = (v, money)=> typeof v==="number" ? (money ? Math.round(v).toLocaleString("en-IN") : (Math.round(v*100)/100).toLocaleString("en-IN",{maximumFractionDigits:2})) : (v==null?"":String(v));
+function hrpxTotRow(sec){ return sec.head.map((_,i)=> i===0 ? "Total ("+sec.rows.length+")" : sec.sum.has(i) ? sec.rows.reduce((a,r)=>a+(typeof r[i]==="number"?r[i]:0),0) : ""); }
+// the PDF fonts have no ₹ / − / arrows: write them the way the font can print
+const hrpxSafe = (t)=> String(t==null?"":t).replace(/₹\s?/g,"Rs ").replace(/−/g,"-").replace(/→/g,"->").replace(/←/g,"<-").replace(/↗/g,"").replace(/[✔✓]/g,"");
+// PDF: one build = one part (new page); A3 landscape when the table is wide, else A4 landscape (step-by-step computation: A4 portrait)
+function hrpxPdf(builds, meta){ const { jsPDF } = window.jspdf; let doc = null;
+  const fmtOf = (b)=>{ const cols = Math.max(...b.pdf.map(s=>s.head.length), 1); return b.portrait ? ["a4","portrait"] : (b.wide || cols>16) ? ["a3","landscape"] : ["a4","landscape"]; };
+  const head = (b)=>{ let y = hrpPdfHead(doc, hrpxSafe(b.title+" — "+hrpMonthLbl(meta.month).toUpperCase()), hrpxSafe(meta.sub)); const W = doc.internal.pageSize.getWidth();
+    if(meta.legacy){ doc.setFillColor(192,57,43); doc.rect(14, y-2, W-28, 8, "F"); doc.setTextColor(255,255,255); doc.setFont("helvetica","bold"); doc.setFontSize(10.5); doc.text("LEGACY MONTH — kept in the Excel payroll. Check these figures against your Excel data.", 16, y+3.5); doc.setTextColor(0,0,0); y += 10; }
+    else if(meta.draft){ doc.setTextColor(192,57,43); doc.setFont("helvetica","bold"); doc.setFontSize(10); doc.text("DRAFT — not approved yet", W-14, 37, { align:"right" }); doc.setTextColor(0,0,0); }
+    return y; };
+  builds.forEach((b,bi)=>{ const [f,o] = fmtOf(b); if(!doc) doc = new jsPDF({ unit:"mm", format:f, orientation:o }); else doc.addPage(f, o);
+    let y = head(b);
+    b.pdf.forEach((s,si)=>{ if(s.pageBreak){ doc.addPage(f, o); y = head(b); }
+      if(s.sub){ if(y > doc.internal.pageSize.getHeight()-30){ doc.addPage(f, o); y = head(b); } doc.setFont("helvetica","bold"); doc.setFontSize(10.5); doc.text(hrpxSafe(s.sub), 14, y+2); y += 5; }
+      const body = s.rows.map(r=>r.map((v,i)=>hrpxSafe(hrpxFmt(v, s.money.has(i))))); if(s.total) body.push(hrpxTotRow(s).map((v,i)=>hrpxFmt(v, s.money.has(i))));
+      const ri = new Set(s.head.map((_,i)=>i).filter(i=>s.rows.some(r=>typeof r[i]==="number")));
+      const cs = {}; ri.forEach(i=>{ cs[i] = { halign:"right" }; }); Object.assign(cs, s.colStyles||{});
+      doc.autoTable({ startY:y, head:[s.head.map(hrpxSafe)], body, styles:Object.assign({ fontSize:7.5, cellPadding:1.2 }, s.style||{}), columnStyles:cs, headStyles:{ fillColor:[15,61,43] }, margin:{ left:14, right:14, bottom:16 },
+        didParseCell:(d)=>{ if(d.section!=="body") return; if(s.total && d.row.index===body.length-1) d.cell.styles.fontStyle = "bold"; if(s.bold && s.bold.test(String(d.row.raw[0]))) d.cell.styles.fontStyle = "bold"; } });
+      y = doc.lastAutoTable.finalY + 6; });
+    if(b.note){ y = hrpPdfPara(doc, y, hrpxSafe(b.note), 8.5); } });
+  const n = doc.getNumberOfPages(); const when = new Date().toLocaleString("en-GB",{ day:"2-digit", month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit" });
+  for(let i=1;i<=n;i++){ doc.setPage(i); const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(); doc.setFont("helvetica","normal"); doc.setFontSize(8); doc.setTextColor(110);
+    doc.text("Printed "+when+(meta.by?" by "+meta.by:"")+(meta.legacy?" · LEGACY":meta.draft?" · DRAFT":""), 14, H-7); doc.text("Page "+i+" of "+n, W-14, H-7, { align:"right" }); doc.setTextColor(0); }
+  return doc; }
+// Excel: ExcelJS (header frozen, filters, SUM totals, number formats); falls back to the plain writer if ExcelJS can't load
+const hrpxCol = (i)=>{ let s = ""; i++; while(i>0){ const m = (i-1)%26; s = String.fromCharCode(65+m)+s; i = Math.floor((i-1)/26); } return s; };
+async function hrpxXl(builds, meta, fileName){
+  let EJ = null; try{ await pgLoadScript("https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js", ()=>!!window.ExcelJS); EJ = window.ExcelJS; }catch(e){ EJ = null; }
+  const used = new Set(); const nameOf = (s)=>{ let b = String(s||"Sheet").replace(/[\\\/\?\*\[\]:]/g," ").slice(0,28); let n = b, k = 2; while(used.has(n.toLowerCase())){ n = b.slice(0,25)+" "+(k++); } used.add(n.toLowerCase()); return n; };
+  const secs = []; builds.forEach(b=>b.xl.forEach((s,i)=>secs.push({ b, s, name:nameOf(s.sheet || (i ? b.sheet+" "+(i+1) : b.sheet)) })));
+  if(!EJ){ const wb = XLSX.utils.book_new(); secs.forEach(({ b, s, name })=>{ const aoa = [s.head, ...s.rows]; if(s.total) aoa.push(hrpxTotRow(s)); if(meta.legacy) aoa.unshift(["LEGACY MONTH — kept in the Excel payroll; check against your Excel data"]); const ws = XLSX.utils.aoa_to_sheet(aoa); const r0 = meta.legacy?2:1; ws["!autofilter"] = { ref:"A"+r0+":"+hrpxCol(s.head.length-1)+(r0+s.rows.length) }; XLSX.utils.book_append_sheet(wb, ws, name); }); XLSX.writeFile(wb, fileName); return; }
+  const wb = new EJ.Workbook(); wb.creator = "BOM Estimator"; wb.calcProperties = { fullCalcOnLoad:true };
+  secs.forEach(({ b, s, name })=>{ const top = meta.legacy ? 3 : 2;   // row 1 = title (row 2 = LEGACY banner) · header next
+    const ws = wb.addWorksheet(name, { views:[{ state:"frozen", ySplit:top, xSplit:1 }], pageSetup:{ orientation:"landscape", fitToPage:true, fitToWidth:1, fitToHeight:0, paperSize:9 } });
+    ws.getCell(1,1).value = COMPANY_NAME+" — "+b.title+" — "+hrpMonthLbl(meta.month)+(meta.sub?" · "+meta.sub:""); ws.getCell(1,1).font = { bold:true, size:12 };
+    if(meta.legacy){ ws.getCell(2,1).value = "LEGACY MONTH — kept in the Excel payroll. Check these figures against your Excel data."; ws.getCell(2,1).font = { bold:true, color:{ argb:"FFFFFFFF" } }; for(let c=1;c<=Math.max(6,s.head.length);c++) ws.getCell(2,c).fill = { type:"pattern", pattern:"solid", fgColor:{ argb:"FFC0392B" } }; }
+    const hr = ws.getRow(top); s.head.forEach((t,i)=>{ const c = hr.getCell(i+1); c.value = t; c.font = { bold:true, color:{ argb:"FFFFFFFF" } }; c.fill = { type:"pattern", pattern:"solid", fgColor:{ argb:"FF0F3D2B" } }; c.alignment = { wrapText:true, vertical:"middle" }; });
+    s.rows.forEach((r,j)=>{ const row = ws.getRow(top+1+j); r.forEach((v,i)=>{ const c = row.getCell(i+1); c.value = v===""||v==null ? null : v; if(typeof v==="number") c.numFmt = s.money.has(i) ? "#,##,##0" : "#,##0.##"; if(typeof v==="string" && v.includes("\n")) c.alignment = { wrapText:true }; }); });
+    const last = top + s.rows.length;
+    if(s.total && s.rows.length){ const tr = ws.getRow(last+1); tr.getCell(1).value = "Total"; s.head.forEach((_,i)=>{ if(i && s.sum.has(i)){ const L = hrpxCol(i); const c = tr.getCell(i+1); c.value = { formula:"SUM("+L+(top+1)+":"+L+last+")" }; c.numFmt = s.money.has(i) ? "#,##,##0" : "#,##0.##"; } }); tr.font = { bold:true }; tr.eachCell(c=>{ c.fill = { type:"pattern", pattern:"solid", fgColor:{ argb:"FFF1F6F2" } }; }); }
+    ws.autoFilter = { from:{ row:top, column:1 }, to:{ row:Math.max(top,last), column:s.head.length } };
+    s.head.forEach((t,i)=>{ const w = s.autoW && s.autoW[i] ? s.autoW[i] : Math.min(40, Math.max(8, String(t).length+2, ...s.rows.slice(0,200).map(r=>String(r[i]==null?"":r[i]).split("\n")[0].length+2))); ws.getColumn(i+1).width = w; });
+    if(b.note && s===b.xl[0]){ const nr = ws.getRow(last+(s.total?3:2)); nr.getCell(1).value = b.note; nr.getCell(1).font = { italic:true, color:{ argb:"FF666666" } }; } });
+  const buf = await wb.xlsx.writeBuffer(); const blob = new Blob([buf], { type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = fileName; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1500); }
+// a section on screen (the table views)
+function hrpxTableEl(sec, testid){ return h("div",{style:{...hrpBox,padding:0,overflowX:"auto",maxHeight:"62vh"}}, h("table",{"data-testid":testid,style:{borderCollapse:"collapse",width:"100%"}},
+  h("thead",null,h("tr",null, sec.head.map((t,i)=>h("th",{key:i,style:{...hrpTh,textAlign:i&&sec.rows.some(r=>typeof r[i]==="number")?"right":"left"}},t)))),
+  h("tbody",null, sec.rows.map((r,j)=>h("tr",{key:j}, r.map((v,i)=>h("td",{key:i,style:{...hrpTd,textAlign:typeof v==="number"?"right":"left",whiteSpace:"nowrap",fontWeight:i===0||/^Net pay|^Total/.test(sec.head[i])?700:400,background:/OT/.test(sec.head[i])&&v?"#fff8e6":/LOP/.test(sec.head[i])&&v?"#fdeeee":undefined}}, hrpxFmt(v, sec.money.has(i)))))),
+    sec.total ? h("tr",{style:{background:"#faf9f4"}}, hrpxTotRow(sec).map((v,i)=>h("td",{key:i,style:{...hrpTd,textAlign:i?"right":"left",fontWeight:700}}, hrpxFmt(v, sec.money.has(i))))) : null))); }
+// the switch "1. As is · 2. Table" for Computation and Weekly hours
+function hrpxViewSwitch(val, set, a, b){ const B = (k,t)=>h("button",{key:k,"data-testid":"hrpx-view-"+k,onClick:()=>set(k),style:{...btnSmall,background:val===k?HR3_G.g7:"#fff",color:val===k?"#fff":HR3_G.g8,borderColor:val===k?HR3_G.g7:colors.border,fontWeight:700}},t);
+  return h("span",{style:{display:"inline-flex",gap:4,alignItems:"center"}}, h("span",{style:{fontSize:12,color:colors.muted}},"View:"), B("asis",a), B("tab",b)); }
+
 function HrpPayRun({ user, ctx, cfg, legacyOnly }){
   const isSA = ctx.isSA, isHr = ctx.isHr, isAcc = ctx.keys.includes("accounts");
   const [month,setMonth] = useState(legacyOnly ? "2026-10" : (window.__hr2Month || hrpPrevMonth())); const [run,setRun] = useState(null); const [lines,setLines] = useState(null); const [emps,setEmps] = useState([]);
   useEffect(()=>{ hrLegacySet([month]); },[month]);   // 2026-12-04T05:00:00Z Paycorrections: legacy banner
   const [setK,setSetK] = useState("wages"); const [who,setWho] = useState("");
+  const [cv,setCv] = useState("asis"); const [wv,setWv] = useState("asis"); const [done,setDone] = useState({}); const [allOpen,setAllOpen] = useState(false); const [xBusy,setXBusy] = useState("");   // build B
   const [view,setView] = useState("sheet"); const [busy,setBusy] = useState(false); const [msg,setMsg] = useState(null); const [ed,setEd] = useState(null); const [pdf,setPdf] = useState(null); const [runs,setRuns] = useState([]); const [marks,setMarks] = useState(null);
   const load = async()=>{ setLines(null); setMarks(null); const [{ data: r }, { data: l, error }, all, { data: rs }] = await Promise.all([ sb.from("pay_run_tbl").select("*").eq("month",month).maybeSingle(), sb.from("pay_line_tbl").select("*").eq("month",month).order("employee_name"), hrpLoadAllEmps(), sb.from("pay_run_tbl").select("month,status").order("month",{ascending:false}) ]);
     if(error) setMsg([hrpMissing(error)?"Run "+HRP_SQL+" first.":error.message,"err"]); setRun(r||null); setLines(l||[]); setEmps(all); setRuns(rs||[]); };
   useEffect(()=>{ load(); },[month]);
   useEffect(()=>{ setWho(""); setView("sheet"); setMsg(null); },[setK]);
+  useEffect(()=>{ setDone({}); },[view, setK, who, month, cv, wv, lines]);   // build B: a pressed button stays done until something on screen changes
   useEffect(()=>{ if(view!=="reg" || marks) return; const last = hrpDaysOf(month).slice(-1)[0]; sb.from("att_mark_tbl").select("employee_name,day,status,in_t,out_t,hours,reason").gte("day",month+"-01").lte("day",last).then(({ data })=>setMarks(data||[])); },[view, month]);
   if(!(isSA || isHr || isAcc || hr3Fin(ctx))) return hrpNote("Payroll is open to Super Admins, HR posts, the Accounts post and the Finance Director post.","err");
   const legacy = run && run.status==="legacy";
@@ -113721,6 +114053,21 @@ function HrpPayRun({ user, ctx, cfg, legacyOnly }){
   const sheetPdf = ()=>{ const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit:"mm", format:"a3", orientation:"landscape" }); hrpPdfHead(doc, (setK==="wages"?"WAGES SHEET":setK==="salary"?"SALARY SHEET":"DIRECTORS' REMUNERATION")+" — "+hrpMonthLbl(month).toUpperCase(), (st?"Status: "+st:"")+" · "+LW.length+" employees");
     doc.autoTable({ startY:30, head:[COLS.map(c=>c[1])], body:LW.map(l=>COLS.map(([k])=>String(cell(l,k)))).concat([COLS.map(([k])=>k==="employee_name"?"Total ("+LW.length+")":HRP_MONEY2.has(k)&&k!=="rate"&&k!=="_hourly"?Math.round(tot[k]||0).toLocaleString("en-IN"):/hours|days/.test(k)?String(Math.round((tot[k]||0)*100)/100):"")]), styles:{ fontSize:7.5, cellPadding:1.2 }, headStyles:{ fillColor:[15,61,43] } });
     setPdf({ doc, name:fname+".pdf" }); };
+  // ---- build B: PDF + Excel of the tab on screen, and Download all ----
+  const xLegacy = legacy || hrIsLegacyMonth(month); const xStatus = xLegacy ? "LEGACY" : locked ? "" : "DRAFT";
+  const xMeta = ()=>({ month, legacy:xLegacy, draft:!xLegacy && !locked, by:me, sub:hrpSetLbl(setK)+" · "+(who || "All employees ("+LW.length+")")+(st?" · Status: "+st:"") });
+  const xKind = (v)=> v==="sheet" ? "sheet" : v==="reg" ? "reg" : v==="weeks" ? (wv==="tab"?"Weekly_Hours_Table":"Weekly_Hours_Weekwise") : v==="calc" ? (cv==="tab"?"Pay_Computation_Table":"Pay_Computation_Stepwise") : v==="law" ? "OT_As_Per_Law" : "Pay_Run_All_Tabs";
+  const xName = (v, ext)=> hrpFn(setK, xKind(v), who || "", month, xStatus)+ext;
+  const xBuild = async(v, rd)=>{ if(v==="sheet") return hrpxSheet(LW, setK, cfg, COLS); if(v==="weeks") return hrpxWeeks(LW, wv); if(v==="calc") return hrpxCalc(LW, cfg, cv); if(v==="law") return hrpxLaw(LW, cfg);
+    if(v==="reg"){ const R = rd || await hrpxRegData(month); return hrpxReg(LW, R.marks, R.hol, month, setK); } return null; };
+  const xViews = ()=> views.map(v=>v[0]);
+  const xRun = async(key, fn)=>{ setXBusy(key); try{ await fn(); setDone(d=>({ ...d, [key]:true })); }catch(e){ alert("Could not make the file: "+(e.message||e)); } setXBusy(""); };
+  const xPdf = ()=>xRun("pdf", async()=>{ const b = await xBuild(view); setPdf({ doc:hrpxPdf([b], xMeta()), name:xName(view, ".pdf") }); });
+  const xXl = ()=>xRun("xl", async()=>{ const b = await xBuild(view); await hrpxXl([b], xMeta(), xName(view, ".xlsx")); });
+  const xAll = async()=>{ const rd = xViews().includes("reg") ? await hrpxRegData(month) : null; const out = []; for(const v of xViews()){ const b = await xBuild(v, rd); if(b) out.push(b); } return out; };
+  const xAllPdf = ()=>xRun("allpdf", async()=>{ const bs = await xAll(); setAllOpen(false); setPdf({ doc:hrpxPdf(bs, xMeta()), name:xName("all", ".pdf") }); });
+  const xAllXl = ()=>xRun("allxl", async()=>{ const bs = await xAll(); await hrpxXl(bs, xMeta(), xName("all", ".xlsx")); });
+  const xBtn = (key, label, doneLbl, on, tid)=> h("button",{"data-testid":tid,disabled:!!done[key] || !!xBusy,onClick:on,style:{...btnSmall,fontWeight:700,opacity:done[key]?0.6:1,cursor:done[key]?"default":"pointer"}}, xBusy===key ? "Working…" : done[key] ? doneLbl : label);
   const months = Array.from(new Set([hrpPrevMonth(), toISODate(new Date()).slice(0,7), month, ...runs.filter(r=>hr3Monthly(r.month)).map(r=>r.month)])).sort().reverse().filter(m=>!legacyOnly || (runs.find(r=>r.month===m)||{}).status==="legacy");
   const canPrep = (isSA || isHr) && !locked && !legacy && !inFlow;
   const runForBar = run && !legacy && cur ? { month, status:st, approval:cur } : null;
@@ -113734,18 +114081,23 @@ function HrpPayRun({ user, ctx, cfg, legacyOnly }){
       canPrep ? h("button",{"data-testid":"hrp-prepare",disabled:busy,onClick:prepare,style:btnPrimary}, busy?"Working…":L.length?"⟳ Read attendance again ("+hrpSetLbl(setK)+")":"Prepare "+hrpSetLbl(setK)+" from attendance") : null,
       isSA && locked ? h("button",{onClick:unlock,style:btnSecondary},"Unlock "+hrpSetLbl(setK)) : null,
       st==="draft" && L.length ? h("button",{onClick:delDraft,style:btnSmall},"Delete draft") : null,
-      LW.length ? h("button",{onClick:xl,style:btnSmall},"⬇ Excel") : null,
-      LW.length ? h("button",{onClick:sheetPdf,style:btnSmall},"👁 PDF") : null),
+      L.length ? h("button",{"data-testid":"hrpx-all",onClick:()=>setAllOpen(true),style:{...btnSmall,fontWeight:700,background:HR3_G.g7,color:"#fff",borderColor:HR3_G.g7}},"⬇ Download all — "+hrpSetLbl(setK)) : null),
     h("div",{style:{display:"flex",gap:8,flexWrap:"wrap",marginBottom:8}}, HRP_SETS.map(([k])=>hrpSetPill(k, k===setK, (lines||[]).filter(l=>hrpSetOf(l)===k).length, (SS(k)||{}).status, ()=>setSetK(k)))),
     runForBar ? h(Hr3ApprovalBar,{ key:setK+month, run:runForBar, ctx, user, label:lbl, hasLines:!!L.length, onDone:load, onLock:lockWith, onPatch:(patch)=>writeSet(patch) }) : null,
     msg ? hrpNote(msg[0],msg[1]) : null,
     cur && cur.note ? hrpNote(cur.note) : null,
     h("div",{style:{display:"flex",gap:4,marginBottom:8,flexWrap:"wrap"}}, views.map(([k,t])=>h("button",{key:k,"data-testid":"hrp-view-"+k,onClick:()=>setView(k),style:{...btnSmall,background:view===k?"#1c1f1a":"#fff",color:view===k?"#fff":colors.muted}},t))),
+    L.length ? h("div",{"data-testid":"hrpx-bar",style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",padding:"6px 10px",background:"#eef6f0",border:"1px solid "+colors.border,borderRadius:8,marginBottom:8}},
+      h("b",{style:{fontSize:13}}, hrpSetLbl(setK)+" › "+((views.find(v=>v[0]===view)||[])[1]||"")),
+      view==="calc" ? hrpxViewSwitch(cv, setCv, "1. As is (step by step)", "2. Table (one row per employee)") : null,
+      view==="weeks" ? hrpxViewSwitch(wv, setWv, "1. As is (week by week)", "2. Table (one row per worker)") : null,
+      h("span",{style:{flex:1}}), h("span",{style:{fontSize:11.5,color:colors.muted}}, who ? who : "All employees"),
+      xBtn("pdf","📄 PDF","✔ PDF opened",xPdf,"hrpx-pdf"), xBtn("xl","📊 Excel","✔ Excel downloaded",xXl,"hrpx-xl")) : null,
     !lines ? h("div",{style:{color:colors.muted}},"Reading…") : !L.length ? h("div",{style:{...hrpBox,color:colors.muted}}, legacy?"No legacy lines in this set for this month.":"Nothing yet in the "+hrpSetLbl(setK)+" — press Prepare "+hrpSetLbl(setK)+" from attendance.") :
     view==="law" ? h(HrpLawView,{ lines:LW, cfg }) :
-    view==="weeks" ? h(HrpWeeksView,{ lines:LW, canEdit:!locked && !inFlow, onEdit:setEd }) :
+    view==="weeks" ? (wv==="tab" ? hrpxTableEl(hrpxWeeks(LW, "tab").pdf[0], "hrpx-weeks-tab") : h(HrpWeeksView,{ lines:LW, canEdit:!locked && !inFlow, onEdit:setEd })) :
     view==="reg" ? h(HrpRegister,{ lines:LW, marks, month, setK, setPdf }) :
-    view==="calc" ? h(HrpComputation,{ lines:L, who, setWho, cfg, month, setK, setPdf }) :
+    view==="calc" ? (cv==="tab" ? h("div",null, hrpNote("Read only — one row per employee, every step as a column (columns that are nil for everyone are left out). Pick 1. As is to see one person's working line by line."), hrpxTableEl(hrpxCalc(LW, cfg, "tab").pdf[0], "hrpx-calc-tab")) : h(HrpComputation,{ lines:L, who, setWho, cfg, month, setK, setPdf })) :
     h("div",{style:{...hrpBox,padding:0,overflowX:"auto",maxHeight:"62vh"}}, h("table",{"data-testid":"hrp-sheet",style:{borderCollapse:"collapse",width:"100%"}},
       h("thead",null,h("tr",null, COLS.map(([k,t])=>h("th",{key:k,style:{...hrpTh,textAlign:HRP_MONEY2.has(k)||/hours|days|wd/.test(k)?"right":"left"}},t)), legacy?h("th",{style:hrpTh},"Side pay"):null, h("th",{style:hrpTh},""))),
       h("tbody",null, LW.map(l=>h("tr",{key:l.id,style:{background:l.hold?"#fdeeee":"transparent"}}, COLS.map(([k])=>h("td",{key:k,style:{...hrpTd,textAlign:HRP_MONEY2.has(k)||/hours|days|wd/.test(k)?"right":"left",fontWeight:k==="net"?700:400,background:k==="ot_hours"||k==="ot_pay"?"#fff8e6":k==="lop_days"&&hrpN(l[k])>0?"#fdeeee":undefined}}, k==="employee_name" ? [l[k], l.hold?h("span",{key:"h",style:{color:colors.danger,fontWeight:700}}," HOLD"):null, l.remarks?h("div",{key:"r",title:l.remarks,style:{fontSize:10.5,color:"#7a5000",maxWidth:220,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}},"⚠ "+l.remarks):null] : cell(l,k))),
@@ -113754,6 +114106,13 @@ function HrpPayRun({ user, ctx, cfg, legacyOnly }){
         h("tr",{style:{background:"#faf9f4"}}, COLS.map(([k])=>h("td",{key:k,style:{...hrpTd,textAlign:"right",fontWeight:700}}, k==="employee_name"?"Total ("+LW.length+")":HRP_MONEY2.has(k)&&k!=="rate"&&k!=="_hourly"?Math.round(tot[k]||0).toLocaleString("en-IN"):/hours|days/.test(k)&&k!=="wd"?Math.round((tot[k]||0)*100)/100:"")), legacy?h("td",{style:hrpTd}):null, h("td",{style:hrpTd}))))),
     LW.length && !legacy && view==="sheet" ? h("div",{style:{fontSize:12.5,color:colors.muted}}, hrpSetLbl(setK)+" — employer: EPS "+hrpRs(tot.eps_er)+" · EPF "+hrpRs(tot.epf_er)+" · EDLI "+hrpRs(tot.edli)+" · ESI "+hrpRs(tot.esi_er)+(tot.lwf_er?" · LWF "+hrpRs(tot.lwf_er):"")+". Cost to company "+hrpRs(hrpN(tot.gross_pay)+hrpN(tot.eps_er)+hrpN(tot.epf_er)+hrpN(tot.edli)+hrpN(tot.esi_er)+hrpN(tot.lwf_er))+".") : null,
     ed ? h(HrpLineEdit,{ l:ed, cfg, onClose:()=>setEd(null), onSave:(inp)=>saveLine(ed, inp) }) : null,
+    allOpen ? h("div",{onClick:()=>setAllOpen(false),style:{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",zIndex:3000,display:"flex",alignItems:"flex-start",justifyContent:"center",paddingTop:80}},
+      h("div",{"data-testid":"hrpx-all-dlg",onClick:e=>e.stopPropagation(),style:{background:"#fff",borderRadius:10,padding:18,width:520,maxWidth:"94vw",boxShadow:"0 8px 30px rgba(0,0,0,.25)"}},
+        h("div",{style:{display:"flex",alignItems:"center",marginBottom:8}}, h("b",{style:{fontSize:15,flex:1}},"⬇ Download all — "+lbl), h("button",{onClick:()=>setAllOpen(false),style:btnSmall},"Close")),
+        h("div",{style:{fontSize:13,marginBottom:6}},"One combined PDF (each tab starts on a new page) and one Excel workbook (a sheet for each tab), for "+(who||"all employees")+":"),
+        h("ul",{style:{margin:"4px 0 10px 18px",fontSize:13}}, views.map(([k,t])=>h("li",{key:k}, t+(k==="calc"?" — "+(cv==="tab"?"table":"step by step"):k==="weeks"?" — "+(wv==="tab"?"table":"week by week"):"")+(k==="reg"?" (+ a Day by day sheet in Excel)":"")))),
+        h("div",{style:{fontSize:12,color:colors.muted,marginBottom:10}},"Computation and Weekly hours go in the view picked on screen."+(xLegacy?" LEGACY month — the files carry the red LEGACY banner.":locked?"":" Not approved yet — the files say DRAFT.")),
+        h("div",{style:{display:"flex",gap:8}}, xBtn("allpdf","📄 Preview combined PDF","✔ PDF opened",xAllPdf,"hrpx-all-pdf"), xBtn("allxl","📊 Excel workbook","✔ Excel downloaded",xAllXl,"hrpx-all-xl")))) : null,
     h(HrpPdf,{ doc:pdf&&pdf.doc, name:pdf&&pdf.name, onClose:()=>setPdf(null) }));
 }
 function HrpLawView({ lines, cfg }){ const W = lines.filter(l=>l.pay_type==="wages");
@@ -113789,7 +114148,7 @@ function HrpRegister({ lines, marks, month, setK, setPdf }){
   const pdf = ()=>{ const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit:"mm", format:"a3", orientation:"landscape" }); hrpPdfHead(doc, title, names.length+" employees");
     doc.autoTable({ startY:30, head:[["Employee", ...days.map(d=>d.slice(8)), "P", "L", "H", wk?"Hrs":""]], body:names.map(n=>{ const M = by[n]||{}; const S = sum(n); return [n, ...days.map(d=>{ const m = M[d]; const tg = tagOf(n, d); if(!m) return tg && tg!=="↗CO" ? tg : (hrpDow(d)===0?"S":hol.has(d)?"HOL":""); return wk && (m.status==="P"||m.status==="M"||m.in_t) ? (m.in_t||"")+"\n"+(m.out_t||"")+"\n"+hx(m)+(tg==="↗CO"?"\nCO":"") : (tg && tg!=="↗CO" ? m.status+"→"+tg : m.status); }), S.P, S.Lv, S.Hd, wk?S.hrs:""]; }), styles:{ fontSize:wk?5.5:7, cellPadding:0.8, halign:"center" }, columnStyles:{ 0:{ halign:"left", cellWidth:34 } }, headStyles:{ fillColor:[15,61,43] } });
     setPdf({ doc, name:fname+".pdf" }); };
-  return h("div",null, h("div",{style:{display:"flex",gap:8,alignItems:"center",margin:"0 0 6px"}}, h("b",null,title), h("span",{style:{flex:1}}), h("button",{onClick:xl,style:btnSmall},"⬇ Excel"), h("button",{onClick:pdf,style:btnSmall},"👁 PDF")),
+  return h("div",null, h("div",{style:{display:"flex",gap:8,alignItems:"center",margin:"0 0 6px"}}, h("b",null,title)),
     h("div",{style:{...hrpBox,padding:0,overflowX:"auto",maxHeight:"62vh"}}, h("table",{"data-testid":"hrp-register",style:{borderCollapse:"collapse"}},
       h("thead",null,h("tr",null, h("th",{style:{...hrpTh,position:"sticky",left:0,background:"#f1f6f2"}},"Employee"), days.map(d=>h("th",{key:d,style:{...hrpTh,textAlign:"center",color:hrpDow(d)===0?"#999":undefined}}, d.slice(8), h("div",{style:{fontSize:9}},["Su","Mo","Tu","We","Th","Fr","Sa"][hrpDow(d)]))), h("th",{style:hrpTh},"P"), h("th",{style:hrpTh},"L"), h("th",{style:hrpTh},"H"), wk?h("th",{style:hrpTh},"Hours"):null)),
       h("tbody",null, names.map(n=>{ const M = by[n]||{}; const S = sum(n); return h("tr",{key:n}, h("td",{style:{...hrpTd,position:"sticky",left:0,background:"#fff",fontWeight:600}},n),
@@ -113835,7 +114194,7 @@ function HrpComputation({ lines, who, setWho, cfg, month, setK, setPdf }){
     setPdf({ doc, name:hrpFn(setK, "calc", l.employee_name, month, "")+".pdf" }); };
   return h("div",{"data-testid":"hrp-calc"}, h("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:6}},
       h("b",{style:{fontSize:15}},"Computation — "), h("select",{value:name,onChange:e=>setWho(e.target.value),style:{...hrpIn,width:230}}, lines.map(x=>h("option",{key:x.employee_name,value:x.employee_name},x.employee_name))),
-      h("span",{style:{fontSize:11,background:"#e5e7eb",borderRadius:8,padding:"1px 8px"}},"READ ONLY"), h("span",{style:{color:colors.muted,fontSize:12}},"how the app worked out "+hrpMonthLbl(month)+" — change attendance or the line (Edit), not this"), h("span",{style:{flex:1}}), h("button",{onClick:pdf,style:btnSmall},"👁 PDF")),
+      h("span",{style:{fontSize:11,background:"#e5e7eb",borderRadius:8,padding:"1px 8px"}},"READ ONLY"), h("span",{style:{color:colors.muted,fontSize:12}},"how the app worked out "+hrpMonthLbl(month)+" — change attendance or the line (Edit), not this")),
     wk && (l.weeks||[]).length ? h("div",{style:{...hrpBox,overflowX:"auto"}}, h("b",null,"Week by week (Mon–Sun)"), h("table",{style:{borderCollapse:"collapse",width:"100%",marginTop:4}},
       h("thead",null,h("tr",null,["Week","Working days","Std h","Hours worked","Paid leave / comp off (+8 h each)","LOP days","Holiday forfeit","OT h","Short h"].map(t=>h("th",{key:t,style:hrpTh},t)))),
       h("tbody",null, l.weeks.map(w=>h("tr",{key:w.label}, [w.label, w.wdays, w.std, w.hours==null?(hrpN(w.wdays)>0?"no hours":"—"):w.hours, w.leave ? w.leave+(w.co?" ("+w.co+" CO)":"") : "", w.absent||"", w.forfeit||"", w.ot||"", w.short||""].map((v,i)=>h("td",{key:i,style:{...hrpTd,background:i===7&&v?"#fff8e6":i===5&&v?"#fdeeee":undefined}},v)))),
