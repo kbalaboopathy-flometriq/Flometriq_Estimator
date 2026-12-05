@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-05T10:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-05T13:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -39206,6 +39206,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"5 Dec 2026", summary:"Built on 2026-12-05T13:00:00Z, on top of 2026-12-05T10:00:00Z. No SQL. PI BUILD 2 — PAYMENT MILESTONES AND PIs. (1) BALANCE PI: the balance (final PI before despatch) now asks the total less what was received AND less the milestones claimed later on the tax invoice (against invoice, retention) — each shows as its own “Less: … (claimed later on the tax invoice)” line on the screen and the PI PDF. Before, a 20% retention after delivery went onto the final PI too. Applies to every PI made from now, old OAs included; PIs already issued keep their amount (none was affected). (2) NEVER A MINUS PI: a PI of any kind that comes out below zero cannot be issued, and a milestone showing more money received than the whole milestone is worth in the order's currency blocks the PI with “the receipt is probably in INR” — shown in red on the PI screen as soon as it happens. (3) CURRENCY: the payment milestones panel says which currency its amounts are in (the PO currency on the OA, else the quote's, else a PI's) and labels Claimed and Received with it; money received before the app is entered in that currency, not INR. (4) PAYMENT TERM CHECK: the milestones panel warns when the % in the OA's payment term differ from the milestones (e.g. term 40/50/10, milestones 40/40/20); Accounts › Proforma Invoices lists every open OA where they differ (“Milestones differ from the payment term”)." },
   { date:"5 Dec 2026", summary:"Built on 2026-12-05T10:00:00Z, on top of 2026-12-05T09:30:00Z. No SQL. ATTENDANCE — I CAME IN EARLIER AT ANY HOUR: the morning IN gate now always offers \"▸ I came in earlier — give my actual IN time\" (before, only after 2 PM). Actual IN time and reason are mandatory; the time must be earlier than now. No checks: a typed IN time no longer puts a dot on the checker's list. Until biometrics." },
 { date:"5 Dec 2026", summary:"Built on 2026-12-05T09:30:00Z, on top of 2026-12-05T09:00:00Z. No new SQL (structure_casting_tool_2026-12-05.sql from 09:00 still needed for the Casting tool). FIX: the 09:00 build kept the old build stamp (08:00) while version.txt said 09:00, so the version check reloaded the page endlessly and everyone saw only Loading... The stamp is corrected, and the version check now reloads at most once per new version, so a stamp mismatch can never lock the app again. 09:00 CASTING: Casting tool (Setup › Raw material › Material specs, Super Admin, one time), spec Casting-<Model>, casting rates model → series + grade → plain Casting, ASTM grade names, retired grades/specs off the pick lists." },
 { date:"5 Dec 2026", summary:"Built on 2026-12-05T08:00:00Z, on top of 2026-12-05T07:00:00Z. No SQL. QUOTE / OA PDF — ANNEXURE-IB ALWAYS ON ITS OWN PAGE: other terms and special instructions (saved inside Order Cancellation Charges in older quotes) are cut out of that row when printing and go on their own page with the Sl No notes — Quote No / Date, then one row per Note No, dash lists on their own lines. The page always starts fresh (no longer squeezed under the Commercial Terms); the Index lists it as “Other Terms, Special Instructions & Notes” and the later page numbers follow. Nothing in the saved quote changes." },
@@ -95840,12 +95841,26 @@ function pmClaim(sel, ms, calc, lines, fold){
       const amt = r2(base*share); if(!(amt>0)) return;
       less.push({ id:m.id, pi:m.proforma_no||"", label:m.label, pct:m.percent, amount:amt, unpaid, fold:unpaid ? (f||"") : "",
         text:"Less: "+(m.proforma_no?(/^PI/i.test(m.proforma_no)?"":"PI ")+m.proforma_no+" — ":"")+m.label+" "+m.percent+"%"+(share<1?" × "+Math.round(share*1000)/10+"% (this lot)":"")+(unpaid ? (f==="fold" ? " (received part; rest folded into this PI)" : " (not yet received)") : (m.received_on ? " (received "+fmtDMY(m.received_on)+")" : "")) }); });
+    // 2026-12-05T13:00:00Z (PI build 2): the balance stops at the milestones claimed later on the tax invoice (against invoice / retention) —
+    // it used to ask "the whole total less what was received", so a 20% retention after delivery went onto the final PI too
+    const lessIds = new Set(less.map(x=>x.id));
+    ms.filter(m=>(m.kind==="delivery" || m.kind==="retention") && !lessIds.has(m.id) && !(Number(m.received_amount)>0) && !/folded|settled/i.test(m.status||"")).forEach(m=>{
+      const amt = r2(calc.grand_total*(Number(m.percent)||0)/100); if(!(amt>0)) return;
+      less.push({ id:m.id, pi:"", label:m.label, pct:m.percent, amount:amt, unpaid:false, fold:"", later:true,
+        text:"Less: "+m.label+" "+m.percent+"% (claimed later on the tax invoice)" }); });
     const amount = r2(calc.grand_total - less.reduce((n,x)=>n+x.amount,0));
-    return { kind:"balance", label:S[0].label, pct, amount, less, share };
+    return { kind:"balance", label:S[0].label, pct, amount, less, share, over:pmOverReceived(ms, cBasic) };
   }
   const kind = S.every(m=>m.kind==="advance") ? "advance" : S.every(m=>m.kind==="retention") ? "retention" : S.length===1 && S[0].kind==="delivery" ? "delivery" : "milestone";
   const label = S.map(m=>m.label).join(" and ");
-  return { kind, label, pct: S.length>1 ? S.map(m=>m.percent).join("% + ")+"" : pct, pctNum:pct, amount: r2(calc.basic_total*pct/100), less:[], share:1 };
+  const cB = r2((lines||[]).reduce((n,l)=>n+(Number(l.unit_price)||0)*(Number(l.ordered_qty)||Number(l.qty)||0),0));
+  return { kind, label, pct: S.length>1 ? S.map(m=>m.percent).join("% + ")+"" : pct, pctNum:pct, amount: r2(calc.basic_total*pct/100), less:[], share:1, over:pmOverReceived(ms, cB) };
+}
+// 2026-12-05T13:00:00Z (PI build 2): a milestone showing more money received than the milestone itself is worth
+// (in the contract's currency, with room for GST and charges) — almost always a receipt entered in INR on a USD/EUR order
+function pmOverReceived(ms, cBasic){
+  if(!(cBasic>0)) return [];
+  return (ms||[]).filter(m=>{ const got = Number(m.received_amount)||0; const worth = cBasic*(Number(m.percent)||0)/100; return got>0 && worth>0 && got > worth*1.35+1; });
 }
 // checks before the PI is issued — returns { block:[…], warn:[…] }
 function pmChecks(pi, sel, ms, claim, isSA){
@@ -95859,7 +95874,8 @@ function pmChecks(pi, sel, ms, claim, isSA){
   const advPaid = S.filter(m=>m.kind==="advance" && (Number(m.received_amount)||0)>0 && m.proforma_id!==pi.revision_of);
   if(advPaid.length) (isSA ? warn : block).push("The advance is already received"+(isSA?" — issue a second advance PI anyway (Super Admin)?":" — only a Super Admin can issue another advance PI."));
   if(claim && claim.kind==="balance") claim.less.filter(x=>x.unpaid && !x.fold).forEach(x=>block.push((/^PI/i.test(x.pi)?"":"PI ")+x.pi+" ("+x.label+") is not paid yet — choose: fold it into this PI, or leave it out."));
-  if(claim && claim.kind==="balance" && claim.amount<0) block.push("The balance comes out below zero — check the receipts against the earlier milestones.");
+  if(claim && claim.amount<0) block.push("This PI comes out below zero ("+claim.amount+") — a PI can never ask a minus amount. Check the receipts against the earlier milestones (an amount entered in INR on a "+String(pi.currency||"").toUpperCase()+" order does this).");   // 2026-12-05T13:00:00Z: any kind, not only the balance
+  if(claim && (claim.over||[]).length) claim.over.forEach(m=>block.push("Milestone “"+m.label+"” ("+m.percent+"%) shows "+m.received_amount+" received — more than the whole milestone is worth in "+String(pi.currency||"INR").toUpperCase()+". The receipt is probably in INR; correct it to the order's currency first (Accounts)."));
   return { block, warn };
 }
 // after issue: the milestones carry the PI
@@ -96093,12 +96109,35 @@ async function pibTdsSweep(user){
 }
 
 // the milestones panel (Order Acceptance, Proforma screen, PI editor)
+// 2026-12-05T13:00:00Z (PI build 2): which currency a contract's milestone amounts are in. Money received before the app
+// must be entered in THIS currency (Ganesh's sheet gave INR on USD orders, so the PIs came out minus).
+async function pmCcyOf(cn){
+  const up = (x)=> String(x||"").trim().toUpperCase();
+  try{ const { data } = await sb.from("sale_order_tbl").select("basis_currency,quote_reference_number").eq("contract_number",String(cn)).limit(1);
+    const so = (data||[])[0];
+    if(so && up(so.basis_currency)) return up(so.basis_currency);
+    if(so && so.quote_reference_number){ const { data: e } = await sb.from("estimates").select("currency").eq("reference_number",so.quote_reference_number).limit(1); if(e && e[0] && up(e[0].currency)) return up(e[0].currency); } }catch(e){}
+  try{ const { data: pc } = await sb.from("proforma_tbl").select("currency").eq("contract_number",String(cn)).not("currency","is",null).limit(1); if(pc && pc[0] && up(pc[0].currency)) return up(pc[0].currency); }catch(e){}
+  return "INR";
+}
+// 2026-12-05T13:00:00Z (PI build 2): the payment term's own percentages against the milestones — null when they agree
+// or when the term gives no clear split (its % must add up to 100)
+function pmTermMismatch(term, rows){
+  const tp = (String(term||"").match(/\d{1,3}(?:\.\d+)?\s*%/g)||[]).map(x=>Number(x.replace(/[^\d.]/g,""))).filter(x=>x>0 && x<=100);
+  const sum = tp.reduce((n,x)=>n+x,0);
+  if(tp.length<1 || Math.abs(sum-100)>0.5 || !(rows||[]).length) return null;
+  const mp = (rows||[]).map(r=>Number(r.percent)||0).filter(x=>x>0);
+  const a = tp.slice().sort((x,y)=>x-y).join("|"), b = mp.slice().sort((x,y)=>x-y).join("|");
+  return a===b ? null : { term:tp, ms:mp };
+}
 function PayMilestonesPanel({ cn, user, canEdit, canReceive, isSA, onChanged }){
   const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [ed,setEd] = useState(null); const [term,setTerm] = useState(""); const [rec,setRec] = useState(null); const [busy,setBusy] = useState(false);
   const [vch,setVch] = useState({});   // PI build: milestone id → receipt vouchers
   const [ccy,setCcy] = useState("INR");   // 2026-11-28T16:00:00Z: claimed amounts are in the contract's currency
+  const [termNow,setTermNow] = useState("");   // 2026-12-05T13:00:00Z (PI build 2): for the payment-term check
   const load = async()=>{ const r = await pmLoad(cn); setErr(r.err||""); setRows(r.rows);
-    try{ const { data: pc } = await sb.from("proforma_tbl").select("currency").eq("contract_number",String(cn)).not("currency","is",null).limit(1); if(pc && pc[0] && pc[0].currency) setCcy(String(pc[0].currency).toUpperCase()); }catch(e){}
+    try{ const { data } = await sb.from("quote_commercial_terms").select("payment_term").eq("reference_number",String(cn)).maybeSingle(); setTermNow((data&&data.payment_term)||""); }catch(e){}
+    try{ setCcy(await pmCcyOf(cn)); }catch(e){}   // 2026-12-05T13:00:00Z (PI build 2): the order's currency — from the PO on the OA, else the quote, else a PI
     try{ const D = await pibLoad([String(cn)]); const m = {}; if(!D.err) D.rows.forEach(x=>x.parts.forEach(p=>{ (m[p.m.id] = m[p.m.id]||[]).push(...x.vouchers.map(v=>({ ...v, pi:x.no }))); })); setVch(m); }catch(e){} };
   useEffect(()=>{ load(); },[cn]);
   const [edErr,setEdErr] = useState(""); const [from,setFrom] = useState(""); const [patMsg,setPatMsg] = useState(""); const [patDone,setPatDone] = useState(false);   // 2026-11-28T14:00:00Z
@@ -96145,16 +96184,19 @@ function PayMilestonesPanel({ cn, user, canEdit, canReceive, isSA, onChanged }){
   return h("div",{"data-testid":"pm-panel"},
     !rows.length ? h("div",{style:{fontSize:12,color:colors.muted}},"No payment milestones yet — the Accounts post sets them; Commercial Terms can't be approved without them.", canEdit ? h("button",{"data-testid":"pm-setup",onClick:startEdit,style:{...btnSmall,marginLeft:8}},"Set up from the payment terms") : h("span",{style:{marginLeft:6}},"("+(mevSetterNames().join(" or ")||"Accounts post")+")")) :
     h(React.Fragment,null,
-      h("table",{style:{borderCollapse:"collapse",width:"100%"}}, h("thead",null,h("tr",null,th("#",24),th("Milestone"),th("%",50),th("When due"),th("PI"),th("Claimed"),th("Received"),th("Status"),th(""))),
+      (()=>{ const mm = pmTermMismatch(termNow, rows); return mm ? h("div",{"data-testid":"pm-term-diff",style:{background:"#fff4d6",border:"1px solid #e9c97a",color:"#7a5200",borderRadius:7,padding:"6px 10px",marginBottom:6,fontSize:12}},   // 2026-12-05T13:00:00Z (PI build 2)
+        h("b",null,"The payment term says "+mm.term.join("% · ")+"% — the milestones are "+mm.ms.join("% · ")+"%. "),"Check against the PO; if the milestones are right, nothing to do.") : null; })(),
+      h("div",{"data-testid":"pm-ccy",style:{fontSize:11.5,color:colors.muted,marginBottom:4}},"Amounts in "+ccy+" — the order's currency. Money received before the app is entered in "+ccy+", not INR."),
+      h("table",{style:{borderCollapse:"collapse",width:"100%"}}, h("thead",null,h("tr",null,th("#",24),th("Milestone"),th("%",50),th("When due"),th("PI"),th("Claimed ("+ccy+")"),th("Received ("+ccy+")"),th("Status"),th(""))),
         h("tbody",null, rows.map(m=>h("tr",{key:m.id,"data-ms":m.sl}, td(m.sl), td(h("span",null,m.label,h("div",{style:{fontSize:10.5,color:colors.muted}},PM_KINDS[m.kind]||m.kind))), td(m.percent+"%"),
           td(h("span",{style:{fontSize:11.5}}, (MEV_TRIG[m.trigger_event||mevGuessTrig(m.kind,m.label)]||MEV_TRIG.other).l+(Number(m.days_after)>0?" + "+m.days_after+" d":""), h("div",{style:{fontSize:10.5,color:colors.muted}}, (MEV_CLAIM(m.kind)==="invoice"?"by tax invoice":"by PI")+(m.event_on?" · happened "+fmtDMY(m.event_on):"")))),
           td(m.kind==="balance" && (m.claims||[]).length ? m.claims.map(c=>c.pi_no+(c.share<1?" ("+Math.round(c.share*1000)/10+"%)":"")).join(", ") : (m.proforma_no||"—")),
-          td(m.claimed_amount ? invMoney(m.claimed_amount,ccy) : "—"), td(h("span",null,(Number(m.received_amount)||0)>0 ? invMoney(m.received_amount,"INR")+(m.received_on?" · "+fmtDMY(m.received_on):"") : "—",
+          td(m.claimed_amount ? ccy+" "+invMoney(m.claimed_amount,ccy) : "—"), td(h("span",null,(Number(m.received_amount)||0)>0 ? ccy+" "+invMoney(m.received_amount,ccy)+(m.received_on?" · "+fmtDMY(m.received_on):"") : "—",
             (vch[m.id]||[]).length ? h("div",{style:{fontSize:10.5}}, (vch[m.id]||[]).map((v,j)=>h("span",{key:j,"data-testid":"pm-vch",title:"Receipt voucher "+v.voucher_no+" — "+accInr(v.amount)+" against "+v.pi+". Click to open it in Accounts.",onClick:()=>{ ACC_NAV.popupId = v.id; appOpenTab("acc_vouchers"); },style:{cursor:"pointer",color:"#185fa5",textDecoration:"underline",marginRight:6}}, v.voucher_no+(v.voucher_date?" "+fmtDMY(v.voucher_date):"")))) : null)),
           td(h("span",null,pill(m.status), m.folded_into ? h("div",{style:{fontSize:10.5,color:colors.muted}},"into "+m.folded_into) : null)),
           td(canReceive && m.proforma_id && m.status!=="Received" && m.status!=="Folded" && m.status!=="Settled" ? h("button",{"data-testid":"pm-receive",title:"Money against a PI is entered only as a Receipt voucher",onClick:()=>setRec({ m }),style:{...btnSmall,fontSize:11}},"Received…") : null))))),
       canEdit && (!locked || isSA) ? h("button",{"data-testid":"pm-edit-btn",onClick:startEdit,style:{...btnSmall,marginTop:6}},locked?"Edit milestones (Super Admin)":"Edit milestones") : null),
-    rec ? h(OsModal,{ title:"Money received against "+(rec.m.proforma_no||"this PI"), sub:"Contract "+cn+" · milestone "+rec.m.sl+" "+rec.m.label+(rec.m.claimed_amount?" · claimed "+invMoney(rec.m.claimed_amount,"INR"):""), onClose:()=>setRec(null), width:560 },
+    rec ? h(OsModal,{ title:"Money received against "+(rec.m.proforma_no||"this PI"), sub:"Contract "+cn+" · milestone "+rec.m.sl+" "+rec.m.label+(rec.m.claimed_amount?" · claimed "+ccy+" "+invMoney(rec.m.claimed_amount,ccy):""), onClose:()=>setRec(null), width:560 },
       h("div",{"data-testid":"pm-rec-where",style:{fontSize:13,lineHeight:1.55}},
         h("div",{style:{background:"#e6f1fb",border:"1px solid #b9d4ee",borderRadius:8,padding:"10px 12px",marginBottom:8}},
           h("b",null,"Money against a PI is entered only as a Receipt voucher."), " Accounts › Vouchers & Books › Vouchers › ", h("b",null,"Receipt"),
@@ -97038,11 +97080,26 @@ function BillAgeingScreen({ user }){
 function PmDueList({ onMake, busy }){
   const [rows,setRows] = useState(null);
   useEffect(()=>{ (async()=>{ try{ const { data, error } = await sb.from("pay_milestone_tbl").select("*").in("status",["Pending PI","PI sent","Part received","Part claimed"]).in("kind",["advance","milestone","balance","retention"]).order("contract_number").order("sl").limit(1000); setRows(error?[]:(data||[])); }catch(e){ setRows([]); } })(); },[]);
-  if(!rows || !rows.length) return null;
-  const next = []; const seen = new Set(); rows.forEach(r=>{ if(r.status==="Pending PI" && !seen.has(r.contract_number)){ seen.add(r.contract_number); next.push(r); } });
-  const unpaid = rows.filter(r=>r.status==="PI sent"||r.status==="Part received");
+  // 2026-12-05T13:00:00Z (PI build 2): OAs whose milestones do not match the % in their payment term (e.g. 40/40/20 vs 40/50/10)
+  const [diff,setDiff] = useState([]); const [diffOpen,setDiffOpen] = useState(false);
+  useEffect(()=>{ (async()=>{ try{
+    const all = await fetchAll("pay_milestone_tbl","contract_number,sl,percent,status");
+    const by = new Map(); (all||[]).forEach(r=>{ const k = String(r.contract_number); if(!by.has(k)) by.set(k,[]); by.get(k).push(r); });
+    const open = Array.from(by.entries()).filter(([k,L])=>L.some(r=>!/^(Received|Settled|Folded)$/.test(r.status||""))).map(([k])=>k);
+    if(!open.length) return;
+    const T = (await ageChunk("quote_commercial_terms","reference_number,payment_term","reference_number",open))||[];
+    const out = []; T.forEach(t=>{ const mm = pmTermMismatch(t.payment_term, by.get(String(t.reference_number))||[]); if(mm) out.push({ cn:String(t.reference_number), ...mm }); });
+    out.sort((a,b)=>a.cn.localeCompare(b.cn)); setDiff(out); }catch(e){} })(); },[]);
+  if((!rows || !rows.length) && !diff.length) return null;
+  const next = []; const seen = new Set(); (rows||[]).forEach(r=>{ if(r.status==="Pending PI" && !seen.has(r.contract_number)){ seen.add(r.contract_number); next.push(r); } });
+  const unpaid = (rows||[]).filter(r=>r.status==="PI sent"||r.status==="Part received");
   const cell = (x,al)=> h("td",{style:{padding:"4px 7px",borderBottom:"1px solid #f0eee6",textAlign:al||"left"}},x);
   return h("div",{"data-testid":"pm-due",style:{marginTop:8}},
+    diff.length ? h("div",{"data-testid":"pm-term-diff-list",style:{marginBottom:8,background:"#fff8e1",border:"1px solid #f0d78c",borderRadius:8,padding:"6px 10px"}},
+      h("div",{style:{display:"flex",gap:8,alignItems:"center"}}, h("b",{style:{fontSize:12,color:"#7a5200"}},"Milestones differ from the payment term ("+diff.length+")"),
+        h("span",{style:{fontSize:11.5,color:colors.muted}},"check each against the PO before its next PI"), h("span",{style:{flex:1}}),
+        h("button",{onClick:()=>setDiffOpen(o=>!o),style:btnSmall},diffOpen?"Hide":"Show")),
+      diffOpen ? h("table",{style:{borderCollapse:"collapse",width:"100%",fontSize:12.5,marginTop:4}}, h("tbody",null, diff.map(r=>h("tr",{key:r.cn}, cell(h(CtRef,{ct:r.cn,compact:true})), cell("Term: "+r.term.join("% · ")+"%"), cell("Milestones: "+r.ms.join("% · ")+"%"))))) : null) : null,
     next.length ? h("div",null, h("div",{style:{fontSize:12,fontWeight:700,color:"#2f4f7a"}},"Next milestone to claim ("+next.length+")"),
       h("table",{style:{borderCollapse:"collapse",width:"100%",fontSize:12.5,marginTop:4}}, h("tbody",null, next.map(r=>h("tr",{key:r.id}, cell(h(CtRef,{ct:r.contract_number,compact:true})), cell(r.sl+" · "+r.label+" — "+r.percent+"%"), cell(PM_KINDS[r.kind]||r.kind),
         cell(h("button",{onClick:()=>onMake(r.contract_number),disabled:busy,style:{...btnSmall,color:"#0f7a5c",borderColor:"#0f7a5c",fontWeight:700}},"Make proforma"),"right")))))) : null,
@@ -101921,7 +101978,10 @@ function ProformaEditor({ user, me, P, piId, onClose, onChanged, onOpen }){
             (/^PI/i.test(x.pi)?"":"PI ")+x.pi+" ("+x.label+") is not paid yet. ",
             h("label",{style:{marginLeft:6}},h("input",{type:"radio","data-testid":"pi-fold-in",disabled:!editable,checked:fold[x.id]==="fold",onChange:()=>setFold(f=>({...f,[x.id]:"fold"}))})," Fold it into this PI"),
             h("label",{style:{marginLeft:10}},h("input",{type:"radio","data-testid":"pi-fold-out",disabled:!editable,checked:fold[x.id]==="leave",onChange:()=>setFold(f=>({...f,[x.id]:"leave"}))})," Leave it out (stays open)"))) : null,
-          h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:4}},"Earlier PIs ask the milestone % of the basic value. The balance (final PI) asks the whole total less what was received — the quantities on this PI decide its share (part despatch).")) : null),
+          h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:4}},"Earlier PIs ask the milestone % of the basic value. The balance (final PI) asks the whole total less what was received, and less the milestones claimed later on the tax invoice (against invoice, retention) — the quantities on this PI decide its share (part despatch)."),
+          claim && (claim.amount<0 || (claim.over||[]).length) ? h("div",{"data-testid":"pi-ms-bad",style:{background:"#fde2e1",color:"#b71c1c",border:"1px solid #f3b3b0",borderRadius:7,padding:"7px 10px",marginTop:6,fontSize:12.5,fontWeight:600}},   // 2026-12-05T13:00:00Z (PI build 2)
+            claim.amount<0 ? h("div",null,"This PI comes out below zero — it cannot be issued.") : null,
+            (claim.over||[]).map(m=>h("div",{key:m.id},"Milestone "+m.sl+" “"+m.label+"” shows "+invMoney(m.received_amount,cur)+" received — more than the whole "+m.percent+"% is worth in "+cur+". The receipt is probably in INR: correct it to "+cur+" before issuing."))) : null) : null),
       msOn ? null : row(fld("Advance asked — % of the total","advance_percent",{w:200}),
         h("label",{style:{display:"flex",flexDirection:"column",gap:3,fontSize:11.5,color:colors.muted,flex:"1 1 220px"}}, pctOn ? "Advance amount ("+cur+") — from the %" : "…or a fixed advance amount ("+cur+")",
           h("input",{value: pctOn ? invMoney(adv,cur) : (pi.advance_amount==null?"":pi.advance_amount), disabled:!editable||pctOn, onChange:e=>set("advance_amount",e.target.value.replace(/[^\d.]/g,"")), style:inputStyle, "data-f":"advance_amount"})),
