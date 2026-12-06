@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-06T06:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-06T07:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -39207,6 +39207,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"6 Dec 2026", summary:"Built on 2026-12-06T07:00:00Z, on top of 2026-12-06T06:00:00Z. No SQL. GRADE MERGE FIX: it stopped at the first grade to delete (“Not specified (FSS)”) because the database will not delete a grade that old lines still carry. Now the rates of a deleted grade are removed first, and where old lines (POs, procurement items …) still carry the name, the grade is retired instead of deleted — off every pick list, the old lines keep their name, nothing is left without its grade. Nothing had changed when it stopped; press Run again." },
   { date:"6 Dec 2026", summary:"Built on 2026-12-06T06:00:00Z, on top of 2026-12-06T05:00:00Z. No new SQL (structure_grade_merge_2026-12-06.sql from 05:00). GRADE MERGE: the tool now shows on this site too, with this site's own approved map (full names by shape; “Not specified (FSS)” and “-” grades deleted with their rates; Coating → Paint; forged grades on plate kept; higher rate kept where two names meet on the same spec unless the units differ). Run it once from Setup › Raw material › Material specs." },
   { date:"6 Dec 2026", summary:"Built on 2026-12-06T05:00:00Z, on top of 2026-12-05T13:00:00Z. Needs SQL: structure_grade_merge_2026-12-06.sql. 🔧 GRADE MERGE (Setup › Raw material › Material specs, Super Admin, one time — replaces the Casting tool, which was never run): grade names become the full designations by shape from the approved map (A240 plate, A479 bar, A182 forgings, A312/A790 pipe, A403/A234 fittings, A193/A194 fasteners, A351/A216 castings) across the grade master, rates, rate history, vendor rates, quotes not yet sent, procurement items, PO lines, GRN items and tags. Old names are retired — off every pick list, old records keep them; forged grades on plate are kept. Deleted: Not specified (FSS) under Angle, Casting, Forging and “-” under BOX, Ball Valve, Cable, with their rates. PVDF → Plastic, Make- ABB(OR) Equvalent → DP Transmitter, Coating → Paint everywhere (masters, rates, master BOMs, draft quotes). Cap gets ASTM A234 WPB and A403 WP304/304L/316/316L; Cartridge gets Pleated PP and Pleated SS 316. 112 procurement items with dirty data deleted; PO/0601/26-27 Orifice line → ASTM A240 Type 316. Where two names meet on the same shape + spec, the HIGHER rate is kept — Excel of the rate merges in the tool. Sent quotes, OAs and the saved quote copies are not touched. PDFs: a forged grade on plate prints “ - Plate” on the PO, Purchase BOM, GRN and Production BOM PDFs; customer documents print the grade as it is. INTEGRITY: new check “integrity_grades” — a grade on a rate or on a new PO/GRN line that is not in the grade master (orphan), and an active grade with no rate and no use (widow); runs with “Run the check now” and nightly where the database scheduler is on." },
   { date:"5 Dec 2026", summary:"Built on 2026-12-05T13:00:00Z, on top of 2026-12-05T10:00:00Z. No SQL. PI BUILD 2 — PAYMENT MILESTONES AND PIs. (1) BALANCE PI: the balance (final PI before despatch) now asks the total less what was received AND less the milestones claimed later on the tax invoice (against invoice, retention) — each shows as its own “Less: … (claimed later on the tax invoice)” line on the screen and the PI PDF. Before, a 20% retention after delivery went onto the final PI too. Applies to every PI made from now, old OAs included; PIs already issued keep their amount (none was affected). (2) NEVER A MINUS PI: a PI of any kind that comes out below zero cannot be issued, and a milestone showing more money received than the whole milestone is worth in the order's currency blocks the PI with “the receipt is probably in INR” — shown in red on the PI screen as soon as it happens. (3) CURRENCY: the payment milestones panel says which currency its amounts are in (the PO currency on the OA, else the quote's, else a PI's) and labels Claimed and Received with it; money received before the app is entered in that currency, not INR. (4) PAYMENT TERM CHECK: the milestones panel warns when the % in the OA's payment term differ from the milestones (e.g. term 40/50/10, milestones 40/40/20); Accounts › Proforma Invoices lists every open OA where they differ (“Milestones differ from the payment term”)." },
@@ -74026,8 +74027,18 @@ async function gmToolRun(me, P){
   const isDel = (s, g)=> GM_DATA.del.some(([a,b])=>N(a)===N(s) && N(b)===N(g));
   // 1. grade master
   P("1/6 · Grade master…");
+  // 2026-12-06T07:00:00Z: rates of a deleted grade go first; where old lines (POs, procurement items …) still carry the name,
+  // the database keeps the grade row — it is retired instead (off every pick list, old lines keep their name, no orphans)
   for(const [s,g] of GM_DATA.del){ const ex = gIdx.get(N(s)+"|"+N(g)); if(!ex) continue;
-    must(await sb.from("grade_tbl").delete().eq("material_grade", ex.material_grade).eq("material_shape", ex.material_shape), "Grade "+g); gIdx.delete(N(s)+"|"+N(g)); add("Grade master", g, s, "deleted", "not required (your call)"); }
+    const { data:dr } = await sb.from("material_rates").select("*").eq("material_shape", ex.material_shape).eq("material_grade", ex.material_grade);
+    for(const r of (dr||[])){ await sb.from("material_rate_vendor_tbl").delete().eq("rate_id", r.id); must(await sb.from("material_rates").delete().eq("id", r.id), "Rate "+r.id);
+      R.push({ spec:r.material_spec, shape:r.material_shape, kept:"— (deleted)", kept_rate:"", uom:r.uom||"", merged:r.material_grade+" @ "+r.rate, note:"grade deleted (your call)" }); add("Rate", r.material_spec+" · "+r.material_grade, r.rate+" "+(r.uom||""), "deleted", "grade deleted"); }
+    const d = await sb.from("grade_tbl").delete().eq("material_grade", ex.material_grade).eq("material_shape", ex.material_shape);
+    if(d.error){
+      if(!/still used|can.?t delete|foreign key|violates/i.test(String(d.error.message||""))) throw new Error("Grade "+g+": "+d.error.message);
+      must(await sb.from("grade_tbl").update({ retired:true }).eq("material_grade", ex.material_grade).eq("material_shape", ex.material_shape), "Grade "+g); ex.retired = true;
+      add("Grade master", g, s, "retired", "not required (your call) — old lines still carry the name, so it is retired instead of deleted"); }
+    else { gIdx.delete(N(s)+"|"+N(g)); add("Grade master", g, s, "deleted", "not required (your call)"); } }
   for(const sh of Array.from(new Set(Object.values(GM_DATA.shapeRename).concat(GM_DATA.moves.map(m=>m[2]))))) await ensureShape(sh);
   for(const [s,g] of GM_DATA.add) await ensureGrade(s, g, null);
   for(const g of grades.filter(g=>!g.retired && !isDel(g.material_shape, g.material_grade))){
