@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-08T06:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-08T07:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -17206,6 +17206,9 @@ function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, o
           style:{display:"block",width:"100%",padding:"5px 7px",fontSize:12,border:"1px solid "+colors.border,borderRadius:4}},
           h("option",{value:""},"\u2014 choose \u2014"),
           delTriggers.map(t=>h("option",{key:t.trigger_key,value:t.trigger_key},t.label))))),
+    h("div",{style:{fontSize:11.5,lineHeight:1.5,background:"#e3f3ea",color:"#0b5a40",border:"1px solid #b9dcc8",borderRadius:6,padding:"6px 9px",marginBottom:10}},
+      h("b",null,"Committed delivery — set by the app. "),"The clock starts on the later of: Code 2 of the GAD and the ITP (only those this order needs) and the first advance received (only the first advance milestone). Neither needed = from the date of order. The app fills \u201cCounted from\u201d and the dates every hour, so a change here is put back. Enter the days and the order date. ",
+      (()=>{ const po = delByPo({ delivery_days: delDays===""?null:Number(delDays), trigger_order_at: delOrderAt }, contractInfo); return h("span",null,"Delivery by PO: ",h("b",null, po.d ? fmtDMY(po.d) : "—")," (",po.clause,")."); })()),
     delTrig==="wo_release" ? h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:8}},"The clock starts when the work order is released into production (Code 2 / Code 1)"+(delView && delView.base_start ? " — released "+fmtDMY(String(delView.base_start).slice(0,10)) : " — not released yet, so the date is anticipated")+".") : null,
     contractInfo && contractInfo.contract_number ? h("div",{style:{border:"1px solid "+colors.border,borderRadius:6,padding:"8px 10px",marginBottom:10}}, h("div",{style:{fontSize:11.5,fontWeight:700,marginBottom:4}},"Delivery clock hold"), h(DelHoldBar,{ cn:contractInfo.contract_number, delView, user, onChanged:()=>loadDelivery() })) : null,
     // Only the dates this option actually depends on are shown, so nobody
@@ -29022,6 +29025,85 @@ async function loadDocStatuses(){
   if(error){ console.error("Document Status master could not be read", error); return []; }
   return docStatusRowsNorm(data).slice().sort((a,b)=>String(docStatusName(a)).localeCompare(String(docStatusName(b))));
 }
+// 2026-12-08T07:00:00Z: COMMITTED DELIVERY CLOCK (rule of 8 Dec 2026). The clock starts on the LATER of
+//  (a) Code 2 (or Code 1 / All Cleared) of the G.A Drawing and the ITP — only those the order needs ("No" to GAD / ITP, or none listed = ignored)
+//  (b) receipt of the FIRST advance milestone (only the first counts; no advance = ignored). Neither needed = from the date of order.
+// The app sets delivery_trigger and the trigger dates itself (sweep "delclk", every hour, and right after a receipt is booked).
+// The PO clause stays "N days from the date of order" — shown as "Delivery by PO". Holds, manual resets and firm dates still win.
+const DCLK_GAD = /^(g\.?\s*a\.?\b|gad\b|general\s+arrangement)/i, DCLK_ITP = /^(itp|qap)\b|itp\s*\/\s*qap|inspection\s*(and|&)\s*test\s*plan/i;
+const DCLK_OK = /^(code ?1|code2-awarded|all cleared)/i;
+const dclkKind = (cat)=> DCLK_GAD.test(String(cat||"").trim()) ? "gad" : DCLK_ITP.test(String(cat||"").trim()) ? "itp" : "";
+const dclkOpen = (s)=> !/cancel|clos|despatched|complete|lost|short/i.test(String((s && s.status)||""));
+const dclkD = (x)=> x ? String(x).slice(0,10) : null;
+const dclkMax = (a,b)=> !a ? b : !b ? a : (a>b?a:b);
+// works out the clock for the given contracts (null = every open contract); returns Map cn -> { rule, gad, itp, adv, needC2, needAdv, c2, advAt, orderAt }
+async function delClockCalc(cns){
+  let sos = cns ? await woIn("sale_order_tbl","contract_number,status,delivery_days,delivery_trigger,trigger_order_at,trigger_code2_at,trigger_advance_at,basis_date,has_advance","contract_number",cns,150)
+                : await fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,status,delivery_days,delivery_trigger,trigger_order_at,trigger_code2_at,trigger_advance_at,basis_date,has_advance"));
+  sos = (sos||[]).filter(dclkOpen); const list = sos.map(s=>String(s.contract_number)); const out = new Map(); if(!list.length) return { sos, out };
+  const docs = (await woIn("universal_documents_tbl","id,entity_id,category,is_archived,info_only","entity_id",list,150,q=>q.eq("entity_type","contract"))).filter(d=>!d.is_archived && !d.info_only && dclkKind(d.category));
+  const hist = docs.length ? await woIn("universal_document_history_tbl","document_id,direction,status,changed_at","document_id",docs.map(d=>d.id),150,q=>q.eq("direction","In")) : [];
+  const okAt = new Map(); hist.forEach(x=>{ if(!DCLK_OK.test(String(x.status||""))) return; const k = String(x.document_id), d = dclkD(x.changed_at); if(!okAt.has(k) || d<okAt.get(k)) okAt.set(k, d); });
+  const reqs = (await woIn("document_requests_tbl","entity_id,category,fulfilled_document_id,info_only","entity_id",list,150,q=>q.eq("entity_type","contract"))).filter(r=>!r.fulfilled_document_id && !r.info_only && dclkKind(r.category));
+  const stg = await woIn("order_stage_tbl","contract_number,esc","contract_number",list,100).catch(()=>[]);
+  const ansBy = new Map((stg||[]).map(s=>[String(s.contract_number), (s.esc && s.esc.docNeed) || {}]));
+  const ms = (await woIn("pay_milestone_tbl","id,contract_number,sl,kind,received_on,folded_into","contract_number",list,150).catch(()=>[]));
+  const rc = ms.length ? await woIn("pay_receipt_tbl","milestone_id,received_on","milestone_id",ms.filter(m=>m.kind==="advance").map(m=>m.id),150).catch(()=>[]) : [];
+  const leg = await woIn("advance_register_tbl","contract_number,advance_received_date","contract_number",list,150).catch(()=>[]);
+  for(const s of sos){ const cn = String(s.contract_number); const ans = ansBy.get(cn) || {};
+    const one = (k)=>{ const ds = docs.filter(d=>String(d.entity_id)===cn && dclkKind(d.category)===k); const rq = reqs.some(r=>String(r.entity_id)===cn && dclkKind(r.category)===k);
+      const a = String((ans[k] && ans[k].ans)||"").toLowerCase(); const need = a!=="no" && (ds.length>0 || rq || a==="yes");
+      if(!need) return { need:false, at:null, why:a==="no"?"answered No":"none for this order" };
+      if(rq) return { need:true, at:null, why:"still to be made / submitted" };
+      if(!ds.length) return { need:true, at:null, why:"not in Document Control yet" };
+      const dates = ds.map(d=>okAt.get(String(d.id))||null); if(dates.some(x=>!x)) return { need:true, at:null, why:"Code 2 awaited" };
+      return { need:true, at:dates.reduce(dclkMax,null), why:"Code 2" }; };
+    const gad = one("gad"), itp = one("itp"); const needC2 = gad.need || itp.need;
+    const c2 = needC2 ? ((gad.need && !gad.at) || (itp.need && !itp.at) ? null : dclkMax(gad.at, itp.at)) : null;
+    const mine = ms.filter(m=>String(m.contract_number)===cn); const adv1 = mine.filter(m=>m.kind==="advance" && m.folded_into==null).sort((a,b)=>(Number(a.sl)||0)-(Number(b.sl)||0))[0];
+    let needAdv, advAt = null;
+    if(adv1){ needAdv = true; const rs = rc.filter(r=>String(r.milestone_id)===String(adv1.id)).map(r=>dclkD(r.received_on)).filter(Boolean).sort(); advAt = [rs[0], dclkD(adv1.received_on)].filter(Boolean).sort()[0] || null; }
+    else if(!mine.length && s.has_advance){ needAdv = true; advAt = leg.filter(l=>String(l.contract_number)===cn).map(l=>dclkD(l.advance_received_date)).filter(Boolean).sort()[0] || null; }
+    else needAdv = false;
+    const rule = needC2 && needAdv ? "later_of_both" : needC2 ? "code2_full_hold" : needAdv ? "receipt_of_advance" : "receipt_of_order";
+    out.set(cn, { rule, gad, itp, needC2, needAdv, c2, advAt, orderAt: dclkD(s.trigger_order_at) || dclkD(s.basis_date) }); }
+  return { sos, out };
+}
+// writes the clock rule and dates where they differ; a date the app cannot find keeps what was typed on the OA
+async function delClockSync(cns, by){
+  const { sos, out } = await delClockCalc(cns); let n = 0;
+  for(const s of sos){ const cn = String(s.contract_number), c = out.get(cn); if(!c) continue;
+    const patch = { delivery_trigger: c.rule, trigger_order_at: dclkD(s.trigger_order_at) || c.orderAt || null,
+      trigger_code2_at: c.needC2 ? (c.c2 || dclkD(s.trigger_code2_at)) : null, trigger_advance_at: c.needAdv ? (c.advAt || dclkD(s.trigger_advance_at)) : null };
+    const same = String(s.delivery_trigger||"")===patch.delivery_trigger && dclkD(s.trigger_order_at)===patch.trigger_order_at && dclkD(s.trigger_code2_at)===patch.trigger_code2_at && dclkD(s.trigger_advance_at)===patch.trigger_advance_at;
+    if(same) continue;
+    const { error } = await sb.from("sale_order_tbl").update(patch).eq("contract_number", s.contract_number); if(error) continue; n++;
+    try{ await logAudit("UPDATE","sale_order_tbl",cn,"Committed delivery clock (auto): "+patch.delivery_trigger+(patch.trigger_code2_at?" · Code 2 "+patch.trigger_code2_at:"")+(patch.trigger_advance_at?" · 1st advance "+patch.trigger_advance_at:"")+" (was "+(s.delivery_trigger||"not set")+")", by||"App", null, null); }catch(e){} }
+  return n;
+}
+function delClockSoon(cns, by){ setTimeout(()=>{ delClockSync(cns, by).catch(e=>console.warn("delClockSync", e)); }, 1500); }
+// the two badges: how the committed date was worked out, and the PO clause
+function delClockBadge(v, c){
+  if(!v) return "No delivery set on the OA";
+  if(v.delivery_days==null) return "Delivery days not set on the OA";
+  if(v.delivery_state==="ON HOLD") return "Clock on hold"+(v.hold_reason?" — "+v.hold_reason:"");
+  if(v.firm) return "Firm date set by "+(v.firm.by||"—")+(v.firm.why?" — "+v.firm.why:"");
+  if(v.delivery_date_override) return "Reset by hand"+(v.delivery_date_override_reason?" — "+v.delivery_date_override_reason:"");
+  const N = v.delivery_days+" days", f = (d)=> d ? fmtDMY(String(d).slice(0,10)) : "awaited";
+  const c2t = ()=>{ if(!c) return "GAD/ITP Code 2 ("+f(v.trigger_code2_at)+")"; const p = []; if(c.gad.need) p.push("GAD "+(c.gad.at?f(c.gad.at):c.gad.why)); if(c.itp.need) p.push("ITP "+(c.itp.at?f(c.itp.at):c.itp.why)); return "Code 2: "+p.join(", "); };
+  const st = v.clock_starts ? "Clock from "+f(v.clock_starts)+" + "+N : "Projected — clock not started yet, + "+N;
+  switch(v.delivery_trigger){
+    case "later_of_both": return st+" · later of "+c2t()+" and 1st advance ("+f(v.trigger_advance_at)+")";
+    case "code2_full_hold": return st+" · "+c2t()+" · no advance on this order";
+    case "receipt_of_advance": return st+" · 1st advance ("+f(v.trigger_advance_at)+") · no GAD/ITP needed";
+    case "receipt_of_order": return st+" · from the date of order ("+f(v.trigger_order_at)+") · no GAD/ITP, no advance";
+    default: return st+" · "+(v.trigger_label||v.delivery_trigger||"rule not set");
+  }
+}
+function delByPo(v, so){ const od = dclkD((v && v.trigger_order_at) || (so && so.basis_date)); const n = v && v.delivery_days;
+  if(n==null || !od) return { d:"", clause: n==null ? "Delivery days not set on the OA" : n+" days from the date of order (order date not set)" };
+  const t = new Date(od+"T00:00:00Z"); t.setUTCDate(t.getUTCDate()+Number(n)); return { d:t.toISOString().slice(0,10), clause: n+" days from the date of order ("+fmtDMY(od)+")" }; }
+
 // 2026-11-01T12:00:00Z: the delivery date with the clock holds (and the work order start) applied — v_contract_delivery_eff.
 // Every read of the delivery view goes through delQ(): it reads the _eff view when it is there and puts the held date and
 // state into delivery_date / delivery_state, so the Order Acceptance, the board, Document Control and the reports all agree.
@@ -39263,6 +39345,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"8 Dec 2026", summary:"Built on 2026-12-08T07:00:00Z, on top of 2026-12-08T06:00:00Z. Run committed_delivery_<company>_2026-12-08.sql once first (each company). COMMITTED DELIVERY CLOCK: the clock starts on the later of Code 2 (or Code 1 / All Cleared) of the GAD and the ITP — only those the order needs (answered No, or none listed = ignored) — and the first advance milestone received (only the first). Neither needed = from the date of order. The app sets what starts the clock and the dates itself: a new sweep every hour (Committed delivery clock) and straight after a receipt is booked; every change is in the audit log. A date the app cannot find keeps what was typed on the OA; holds, manual resets and firm dates still win. KEY ORDERS REVIEW: Committed date with a badge saying how it was worked out, and Delivery by PO (order date + days) with the clause badge; the 7 / 30 / 60-day windows use the committed date; Excel and PDF carry both. OA delivery panel: a note that the app sets the clock, with the delivery by PO." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T06:00:00Z, on top of 2026-12-08T05:30:00Z. No new SQL. ★ KEY ORDERS REVIEW: green theme, bolder text. New Stuck at column and, in Review, 💡 Where it is stuck with four cards — Documents, Production, RFIs, Accounts (first red one in that order is where it is stuck). Each card has Show all: Documents lists to submit / Code 2-3 with us / with the client / approved; Production shows every Sl No route card, % done, where it is now, each operation; RFIs lists every RFI with status and planned date; Accounts shows advance, stage and despatched lots awaiting payment. 🗂 badge on each row: number of reviews and actions still open (from the task cards). Earlier reviews show action open / done. 🎤 Speak types the decision (English or Tamil, Chrome/Edge)." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T05:30:00Z, on top of 2026-12-08T05:00:00Z. No new SQL. FIX: ★ Key orders review went blank as soon as an order had a delivery date (the delivery cell was built wrongly). Nothing else changed." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T05:00:00Z, on top of 2026-12-08T04:00:00Z. SQL: structure_key_orders_2026-12-08.sql (both companies); Flometriq also key_orders_picks_FLOMETRIQ_2026-12-08.sql. ★ KEY ORDERS REVIEW (Order Status › Review, and Tasks next to Order Processing Review): three lists — Delivery hit (delivery passed, or due within 7 / 30 / 60 days), 3.2 orders, Picked by Super Admin (tick several contracts, they stay until removed). Each row: delivery light and days late/left, stage and who holds it, last review. Review (Super Admins and department heads): decision, optional action with owner post and due date — the action becomes a task card for the post holder. Super Admins remove a review any time (Remove review); it stays in the history, marked removed. Excel and PDF (preview) of the list." },
@@ -60452,7 +60535,7 @@ async function korLoad(){
   try{ await delEffCheck(); }catch(e){}
   const [O, sos, mtcs, pk, rv, posts] = await Promise.all([
     omLoad(),
-    fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,customer_name,status")),
+    fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,customer_name,status,basis_date")),
     fetchPaged(()=>sb.from("contract_mtc_tbl").select("*")).catch(()=>[]),
     sb.from("key_order_pick_tbl").select("*"),
     sb.from("key_order_review_tbl").select("*").order("reviewed_at",{ascending:false}).limit(2000),
@@ -60475,6 +60558,11 @@ async function korLoad(){
   let rfis = []; try{ rfis = await fetchPaged(()=>sb.from("qc_rfi_tbl").select("*")); }catch(e){}
   const rfiBy = new Map(); (rfis||[]).forEach(x=>{ const k = String(x.contract_number); if(!rows.has(k)) return; if(!rfiBy.has(k)) rfiBy.set(k, []); rfiBy.get(k).push(x); });
   const despBy = new Map(); (O.desp||[]).filter(d=>!d.paidAt).forEach(d=>{ const k = String(d.cn); if(!despBy.has(k)) despBy.set(k, []); despBy.get(k).push(d); });
+  // 2026-12-08T07:00:00Z: committed delivery (with how it was worked out) and the delivery by PO (with the clause)
+  try{ const cns = Array.from(rows.keys()); let dv = []; for(let i=0;i<cns.length;i+=150){ const q = await delQ().select("*").in("contract_number",cns.slice(i,i+150)); dv = dv.concat((q && q.data)||[]); }
+    const dvBy = new Map(dv.map(x=>[String(x.contract_number), x])); let calc = new Map(); try{ calc = (await delClockCalc(cns)).out; }catch(e){}
+    rows.forEach(r=>{ const v = dvBy.get(r.cn), so = soBy.get(r.cn)||{}; r.how = delClockBadge(v, calc.get(r.cn)); const po = delByPo(v, so); r.poD = po.d; r.poClause = po.clause;
+      if(!r.d && v && v.delivery_date){ r.d = String(v.delivery_date).slice(0,10); r.days = dayN(r.d); r.state = v.delivery_state; } }); }catch(e){ console.warn("kor delivery", e); }
   rows.forEach(r=>{ r.ins = korSecs(r, docBy.get(r.cn), rfiBy.get(r.cn), despBy.get(r.cn), today); });
   const reviews = (rv && !rv.error && rv.data) || [];
   const tids = Array.from(new Set(reviews.map(x=>x.task_id).filter(Boolean))); const tst = new Map();
@@ -60546,7 +60634,7 @@ function KeyOrdersScreen({ user }){
     setF({ dec:"", act:"", post:"", due:"" }); setMicMsg(""); load(); };
   const pdf = ()=>{ try{ const { jsPDF } = window.jspdf; const doc = new jsPDF({ orientation:"landscape", unit:"mm", format:"a4" });
       doc.setFontSize(14); doc.text("Key orders review — "+({hit:"Delivery hit (within "+win+" days + past)",c32:"3.2 orders",pick:"Picked by Super Admin"})[tab], 12, 14); doc.setFontSize(9); doc.text("Printed "+fmtDMY(D.today)+" by "+(user.username||""), 12, 20);
-      doc.autoTable({ startY:24, head:[["Contract","Client","Value","Delivery","Stuck at","Stage · with","Last review"]], body: shown.map(r=>{ const lv = D.last.get(r.cn); return [r.cn, r.client, r.val!=null?obsMoney(r.ccy,r.val):"", (r.d?fmtDMY(r.d)+" · ":"")+dtxt(r), (r.ins&&r.ins.stuck)||"", r.stage+(r.with?" — "+r.with:""), lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision+(lv.action?" · "+lv.action+" → "+(lv.owner_name||""):"") : "not reviewed yet"]; }),
+      doc.autoTable({ startY:24, head:[["Contract","Client","Value","Delivery","Stuck at","Stage · with","Last review"]], body: shown.map(r=>{ const lv = D.last.get(r.cn); return [r.cn, r.client, r.val!=null?obsMoney(r.ccy,r.val):"", (r.d?"Committed "+fmtDMY(r.d)+" · ":"")+dtxt(r)+(r.how?"\n"+r.how:"")+"\nBy PO "+(r.poD?fmtDMY(r.poD):"—")+(r.poClause?" ("+r.poClause+")":""), (r.ins&&r.ins.stuck)||"", r.stage+(r.with?" — "+r.with:""), lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision+(lv.action?" · "+lv.action+" → "+(lv.owner_name||""):"") : "not reviewed yet"]; }),
         theme:"grid", styles:{ fontSize:8, cellPadding:1.5 }, headStyles:{ fillColor:[15,110,86], textColor:[255,255,255] } });
       pdfShow(doc, "Key_orders_review_"+tab+"_"+D.today+".pdf"); }catch(e){ setMsg("✗ Could not make the PDF: "+(e.message||e)); } };
   const r0 = open ? D.rows.get(open) : null; const revOf = open ? D.reviews.filter(x=>String(x.contract_number)===open) : [];
@@ -60578,7 +60666,7 @@ function KeyOrdersScreen({ user }){
   return h("div",{"data-testid":"key-orders",style:{padding:"14px 18px",display:"grid",gridTemplateColumns: r0 ? "minmax(0,1fr) 460px" : "minmax(0,1fr)",gap:14,background:"#f3f9f5",minHeight:"100%",fontWeight:600}},
     h("div",null,
       h("div",{style:{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}, h("span",{style:{fontSize:20,fontWeight:900,color:KOR_TH.g}},"★ Key orders review"), h("span",{style:{flex:1}}),
-        h("button",{onClick:()=>exportRowsToExcel([{label:"Contract",get:r=>r.cn},{label:"Client",get:r=>r.client},{label:"Value",get:r=>r.val!=null?obsMoney(r.ccy,r.val):""},{label:"Delivery",get:r=>r.d?fmtDMY(r.d):""},{label:"Days",get:r=>r.days==null?"":r.days},{label:"Stuck at",get:r=>(r.ins&&r.ins.stuck)||""},{label:"Stage",get:r=>r.stage},{label:"With",get:r=>r.with||""},{label:"Last review",get:r=>{ const lv = D.last.get(r.cn); return lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision : ""; }}], shown, "Key orders", "Key_orders_"+tab+"_"+D.today),style:{...btnSmall,fontWeight:700}},"Excel"),
+        h("button",{onClick:()=>exportRowsToExcel([{label:"Contract",get:r=>r.cn},{label:"Client",get:r=>r.client},{label:"Value",get:r=>r.val!=null?obsMoney(r.ccy,r.val):""},{label:"Committed delivery",get:r=>r.d?fmtDMY(r.d):""},{label:"How worked out",get:r=>r.how||""},{label:"Delivery by PO",get:r=>r.poD?fmtDMY(r.poD):""},{label:"PO clause",get:r=>r.poClause||""},{label:"Days",get:r=>r.days==null?"":r.days},{label:"Stuck at",get:r=>(r.ins&&r.ins.stuck)||""},{label:"Stage",get:r=>r.stage},{label:"With",get:r=>r.with||""},{label:"Last review",get:r=>{ const lv = D.last.get(r.cn); return lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision : ""; }}], shown, "Key orders", "Key_orders_"+tab+"_"+D.today),style:{...btnSmall,fontWeight:700}},"Excel"),
         h("button",{onClick:pdf,style:{...btnSmall,fontWeight:700}},"PDF"), h("button",{onClick:()=>{ setD(null); load(); },style:{...btnSmall,fontWeight:700}},"Refresh")),
       h("div",{style:{fontSize:12.5,color:"#3d4a42",margin:"4px 0 10px",fontWeight:500}},"The orders that need your eye. Press a row's Review to see where it is stuck and record the decision; an action becomes a task card on the owner post's board and My Day."+(can?"":" View only — Super Admins and department heads review.")),
       D.missing ? h("div",{style:{background:"#fdecea",color:"#a3312a",borderRadius:6,padding:"8px 10px",fontSize:12.5,marginBottom:8}},"Key orders review is not switched on yet — ask a Super Admin to run "+KOR_SQL+".") : null,
@@ -60601,7 +60689,10 @@ function KeyOrdersScreen({ user }){
         h("thead",null,h("tr",null,["Contract","Delivery","Stuck at","Stage · with","Reviews",""].map(th))),
         h("tbody",null, shown.map(r=>{ const lv = D.last.get(r.cn); const red = r.ins && r.ins.stuckKey; return h("tr",{key:r.cn,"data-testid":"kor-row",style:{background:open===r.cn?KOR_TH.gl:"transparent"}},
           td(h("div",null, h("b",{style:{fontWeight:900}},r.cn), r.is32 ? h("span",{style:{...pillS("#eef3fb","#1d4f91"),marginLeft:6}},"3.2") : null, h("div",{style:{fontSize:12,color:"#3d4a42"}},r.client), r.val!=null ? h("div",{style:{fontSize:12,color:colors.muted}},obsMoney(r.ccy,r.val)+(r.approx?" ≈":"")) : null)),
-          td(h("div",null, h("div",{style:{whiteSpace:"nowrap"}}, dot(light(r)), h("b",{style:{fontWeight:800}},dtxt(r))), r.d ? h("div",{style:{fontSize:12,color:colors.muted}},fmtDMY(r.d)+(r.state && r.state!=="FIRM"?" ("+String(r.state).toLowerCase()+")":"")) : null)),
+          td(h("div",null, h("div",{style:{whiteSpace:"nowrap"}}, dot(light(r)), h("b",{style:{fontWeight:800}},dtxt(r))), r.d ? h("div",{style:{fontSize:12.5,marginTop:2}}, h("span",{style:{color:colors.muted}},"Committed "), h("b",{style:{fontWeight:800,color:KOR_TH.g}},fmtDMY(r.d)), r.state && r.state!=="FIRM"?" ("+String(r.state).toLowerCase()+")":"") : null,
+            r.how ? h("div",{"data-testid":"kor-how",title:"How the committed date was worked out",style:{display:"inline-block",marginTop:3,fontSize:11,lineHeight:1.35,background:KOR_TH.gl,color:KOR_TH.g,border:"1px solid "+KOR_TH.line,borderRadius:10,padding:"2px 8px",maxWidth:300,fontWeight:600}},r.how) : null,
+            (r.poD || r.poClause) ? h("div",{style:{fontSize:12,marginTop:5,color:colors.muted}},"By PO ", h("b",{style:{color:"#172b4d"}}, r.poD ? fmtDMY(r.poD) : "—")) : null,
+            r.poClause ? h("div",{"data-testid":"kor-clause",title:"The delivery clause on the order",style:{display:"inline-block",marginTop:2,fontSize:11,lineHeight:1.35,background:"#f4f5f7",color:"#44546f",border:"1px solid #dfe1e6",borderRadius:10,padding:"2px 8px",maxWidth:300}},r.poClause) : null)),
           td(h("span",{"data-testid":"kor-stuck",style:pillS(red?"#fdecea":KOR_TH.gl, red?"#a3312a":KOR_TH.g)}, (r.ins&&r.ins.stuck)||"")),
           td(h("div",null, r.stage, r.with ? h("div",{style:{fontSize:12,color:colors.muted}},"with "+r.with) : null)),
           td(h("div",null, badge(r.cn), lv ? h("div",{style:{fontSize:12,color:colors.muted,marginTop:3}},"last "+fmtDMY(lv.reviewed_at)+": "+lv.decision) : null)),
@@ -73265,6 +73356,7 @@ const SWEEPS = [
   { k:"mev",      l:"Money events card, calendar and app-made ledgers", m:240, run:(by)=>mevSweep(by, true) },   // 2026-11-28T14:00:00Z
   { k:"ebrc",     l:"e-BRC reconciliation (IRMs vs receipts)", m:240, run:(by)=>ebrcSweep(by) },   // 2026-11-28T16:00:00Z
   { k:"hrpay",    l:"HR — discrepancy cards, salary hold, strikes, silent machines", m:240, run:(by)=>hrpSweep(by) },   // 2026-11-29T08:00:00Z
+  { k:"delclk",   l:"Committed delivery clock (GAD/ITP Code 2 and first advance)", m:60, run:(by)=>delClockSync(null, by) },   // 2026-12-08T07:00:00Z
   { k:"stgdue",   l:"Stage cards with no due date", m:240, run:()=>{ STG_DUE_FIXED = false; return stgDueFix(); } } ];
 const sweepCn = (k)=>"__sweep:"+k+"__";
 // 2026-11-27T09:00:00Z: CLOCK GUARD — a computer whose clock is wrong stamped the sweeps hours in the future (27-11 incident: every sweep
@@ -97883,7 +97975,7 @@ async function pmSave(cn, list, user, existing){
 async function pmReceive(m, a, user){
   const amt = Number(a.amount); if(!(amt>0)) throw new Error("Give the amount received."); if(!a.on) throw new Error("Give the date received.");
   let me = ""; try{ me = await despMe(user); }catch(e){}
-  const { error } = await sb.from("pay_receipt_tbl").insert({ milestone_id:m.id, contract_number:m.contract_number, amount:amt, received_on:a.on, ref:a.ref||null, note:a.note||null, by_name:me||user?.username||"" });
+  const { error } = await sb.from("pay_receipt_tbl").insert({ milestone_id:m.id, contract_number:m.contract_number, amount:amt, received_on:a.on, ref:a.ref||null, note:a.note||null, by_name:me||user?.username||"" }); if(!error) delClockSoon([m.contract_number], me||user?.username||"App");
   if(error) throw new Error(/pay_receipt_tbl/.test(error.message||"") ? "Run "+PM_SQL+" first." : error.message);
   const got = r2((Number(m.received_amount)||0)+amt); const due = Number(m.claimed_amount)||0;
   await sb.from("pay_milestone_tbl").update({ received_amount:got, received_on:a.on, status: due>0 && got+0.5<due ? "Part received" : "Received" }).eq("id",m.id);
