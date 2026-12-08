@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-08T07:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-08T08:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4202,6 +4202,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
     addSub("Accounts", "Billing", { key:"chase_pay", label:"📨 Chase letters — payment" });
     addSub("QC", "Quality", { key:"chase_qc", label:"📨 RFI reminders" });
     addSub("QC", "Quality", { key:"mtc_awaited", label:"🧪 MTC awaited" });   // 2026-11-27T05:00:00Z
+    if(["production_manager","accounts","finance_director","md"].some(k=>holds(k))){ addSub("Production", "Plan", { key:"prod_plan", label:"📅 Production plan & WIP" }); addSub("Accounts", "Period", { key:"prod_plan", label:"📅 Production plan & WIP" }); }   // 2026-12-08T08:00:00Z
     if(korHeadPosts().some(k=>holds(k))){ addSub("Order Status", "Review", { key:"key_orders", label:"★ Key orders review" }); addSub("Tasks", "Tasks", { key:"key_orders", label:"★ Key orders review" }); }   // 2026-12-08T05:00:00Z: Super Admins + department heads
     // 2026-12-07T10:00:00Z: the QC working screens follow the QC posts (QC Manager, QC Engineer, Welding Inspector), whatever the login type
     if(holds("qc") || holds("qc_engineer") || holds("welding_inspector")){
@@ -39345,6 +39346,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"8 Dec 2026", summary:"Built on 2026-12-08T08:00:00Z, on top of 2026-12-08T07:00:00Z. NEEDS SQL (Flometriq): structure_production_plan_2026-12-08.sql, then data_production_plan_FLOMETRIQ_2026-12-08.sql (Levaflow: structure only). PRODUCTION PLAN & WIP (Production › Plan and Accounts › Period): replaces the Production_schedule Excel. Monthly schedule — every open order with its value (OA), stock at the start, production this month (only field entered — Production Head post or a Super Admin; the app suggests from the route cards / the plan; a changed figure needs a reason), shipped (books), stock at close, still to make. Close the month: balances carry to the next month and WIP + Finished Goods post to Accounts › Period Close at once (Components and Sub-assemblies stay with Accounts); Accounts can't change them; reopen by the Production Head, Finance Director or a Super Admin; a month locked in Accounts can be unlocked by the same posts from this screen. Unscheduled — orders waiting for GAD / ITP Code 2. Year view — production (Excel up to Oct 2026, then the close), sales from the books, opening WIP from the books, the WIP track and a chart, from Apr 2023." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T07:00:00Z, on top of 2026-12-08T06:00:00Z. Run committed_delivery_<company>_2026-12-08.sql once first (each company). COMMITTED DELIVERY CLOCK: the clock starts on the later of Code 2 (or Code 1 / All Cleared) of the GAD and the ITP — only those the order needs (answered No, or none listed = ignored) — and the first advance milestone received (only the first). Neither needed = from the date of order. The app sets what starts the clock and the dates itself: a new sweep every hour (Committed delivery clock) and straight after a receipt is booked; every change is in the audit log. A date the app cannot find keeps what was typed on the OA; holds, manual resets and firm dates still win. KEY ORDERS REVIEW: Committed date with a badge saying how it was worked out, and Delivery by PO (order date + days) with the clause badge; the 7 / 30 / 60-day windows use the committed date; Excel and PDF carry both. OA delivery panel: a note that the app sets the clock, with the delivery by PO." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T06:00:00Z, on top of 2026-12-08T05:30:00Z. No new SQL. ★ KEY ORDERS REVIEW: green theme, bolder text. New Stuck at column and, in Review, 💡 Where it is stuck with four cards — Documents, Production, RFIs, Accounts (first red one in that order is where it is stuck). Each card has Show all: Documents lists to submit / Code 2-3 with us / with the client / approved; Production shows every Sl No route card, % done, where it is now, each operation; RFIs lists every RFI with status and planned date; Accounts shows advance, stage and despatched lots awaiting payment. 🗂 badge on each row: number of reviews and actions still open (from the task cards). Earlier reviews show action open / done. 🎤 Speak types the decision (English or Tamil, Chrome/Edge)." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T05:30:00Z, on top of 2026-12-08T05:00:00Z. No new SQL. FIX: ★ Key orders review went blank as soon as an order had a delivery date (the delivery cell was built wrongly). Nothing else changed." },
@@ -60584,6 +60586,311 @@ async function korProd(cn){
     return { sl:c.item_sl_no, item:c.model||c.item||c.description||"", qty, pct: tot ? Math.round(dn*100/tot) : 0, now: now ? now.name : "All operations done", per }; });
 }
 const KOR_TH = { g:"#0b5a40", gd:"#0f6e56", gl:"#e3f3ea", gx:"#f2faf5", line:"#b9dcc8" };
+// =====================================================================================================================
+// 2026-12-08T08:00:00Z: 📅 PRODUCTION PLAN & WIP (replaces the Production_schedule Excel)
+// Rules (8 Dec 2026): production = the Excel for every month up to Oct 2026, then the Production Head's month close;
+// sales = the books (Manufacturing Sales ledger) for every month; the year's opening WIP = the books (it can't change).
+// WIP track = opening + production − sales. Order values, qty and prices come from the OAs; the stock on each order is
+// what was counted as produced. The month close (Production Head post or a Super Admin) carries balances to the next
+// month and posts Work in Process + Finished Goods to Accounts › Period Close straight away.
+// =====================================================================================================================
+const PP_SQL = "structure_production_plan_2026-12-08.sql";
+const PP_FIRST_APP_MONTH = "2026-11";
+const PP_PRE = /PR released|BOM|Purchase BOM|hold|document|approval|Code 2|not started|awaited|to be made/i;
+const PP_TH = { g:"#0b5a40", gd:"#0f6e56", gl:"#e3f3ea", line:"#b9dcc8", cream:"#fff4cf", orange:"#ffe8cc", green:"#e9f7df" };
+const ppL = (v)=> v==null || isNaN(v) ? "—" : "₹"+(Number(v)/1e5).toLocaleString("en-IN",{ minimumFractionDigits:2, maximumFractionDigits:2 })+" L";
+const ppR = (v)=> v==null || isNaN(v) ? "—" : "₹"+Math.round(Number(v)).toLocaleString("en-IN");
+const ppMon = (m)=>{ const [y,mo] = String(m).split("-").map(Number); return ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][mo-1]+" "+y; };
+const ppNext = (m)=>{ let [y,mo] = String(m).split("-").map(Number); mo++; if(mo>12){ mo=1; y++; } return y+"-"+String(mo).padStart(2,"0"); };
+const ppPrev = (m)=>{ let [y,mo] = String(m).split("-").map(Number); mo--; if(mo<1){ mo=12; y--; } return y+"-"+String(mo).padStart(2,"0"); };
+const ppFyOf = (m)=>{ const [y,mo] = String(m).split("-").map(Number); const s = mo>=4 ? y : y-1; return { start:s+"-04", label:String(s).slice(2)+"-"+String(s+1).slice(2), months:Array.from({length:12},(_,i)=>{ const mm = 4+i; return (mm>12? s+1 : s)+"-"+String(mm>12?mm-12:mm).padStart(2,"0"); }) }; };
+const ppMissing = (e)=> /relation|does not exist|schema cache/i.test((e && e.message)||String(e||""));
+async function ppWho(user){ const { me, keys } = await myPostKeys(user); const sa = user && user.role==="super_admin";
+  return { me: me || (user && user.username) || "", sa, close: sa || keys.includes("production_manager"), reopen: sa || keys.includes("production_manager") || keys.includes("finance_director"), unlock: sa || keys.includes("production_manager") || keys.includes("finance_director") }; }
+const PP_WHO_CLOSE = { posts:["production_manager"], roles:["super_admin"], why:"only the Production Head post or a Super Admin closes the production month." };
+const PP_WHO_REOPEN = { posts:["production_manager","finance_director"], roles:["super_admin"], why:"reopening a closed month changes the WIP already posted to Accounts." };
+
+// the books: Manufacturing Sales by month (and by contract for one month), the year's opening WIP
+async function ppBooks(){
+  const L = await sb.from("acc_ledger_tbl").select("id,name,code").ilike("name","Manufacturing Sales"); if(L.error) throw L.error;
+  const led = (L.data||[])[0]; if(!led) return { led:null, byMonth:{}, lines:[], vB:new Map() };
+  const lines = await fetchPaged(()=>sb.from("acc_voucher_line_tbl").select("voucher_id,dr,cr").eq("ledger_id",led.id));
+  const ids = Array.from(new Set(lines.map(x=>x.voucher_id))); let vs = [];
+  for(let i=0;i<ids.length;i+=300){ const r = await sb.from("acc_voucher_tbl").select("id,voucher_no,voucher_date,status,is_test,src_contract").in("id",ids.slice(i,i+300)); if(r.error) throw r.error; vs = vs.concat(r.data||[]); }
+  const vB = new Map(vs.filter(v=>v.status!=="Cancelled" && !v.is_test).map(v=>[v.id,v])); const byMonth = {};
+  lines.forEach(x=>{ const v = vB.get(x.voucher_id); if(!v) return; const m = String(v.voucher_date).slice(0,7); byMonth[m] = (byMonth[m]||0)+(Number(x.cr)||0)-(Number(x.dr)||0); });
+  return { led, byMonth, lines, vB };
+}
+function ppBooksByContract(B, month){ const out = new Map(); let linked = 0, total = 0; const after = new Map();
+  B.lines.forEach(x=>{ const v = B.vB.get(x.voucher_id); if(!v) return; const vm = String(v.voucher_date).slice(0,7); const a = (Number(x.cr)||0)-(Number(x.dr)||0);
+    if(vm > month){ if(v.src_contract) after.set(String(v.src_contract), (after.get(String(v.src_contract))||0)+a); return; }
+    if(vm !== month) return; total += a;
+    if(v.src_contract){ const k = String(v.src_contract); const o = out.get(k)||{ amt:0, docs:[] }; o.amt += a; if(!o.docs.includes(v.voucher_no)) o.docs.push(v.voucher_no); out.set(k,o); linked += a; } });
+  return { by:out, linked, total, unlinked: total-linked, after };
+}
+async function ppFyOpening(fyStart){   // books: March closing of the year before + the 1 April restatement on the WIP & FG ledger
+  const prevMar = ppPrev(fyStart); let v = 0, src = "books";
+  const p = await sb.from("acc_period_tbl").select("month,wip_closing").eq("month",prevMar).maybeSingle(); if(p.data && p.data.wip_closing!=null) v += Number(p.data.wip_closing)||0;
+  const l = await sb.from("acc_ledger_tbl").select("id").eq("code",ACC_STK.wip).maybeSingle();
+  if(l.data){ const ln = await sb.from("acc_voucher_line_tbl").select("voucher_id,dr,cr").eq("ledger_id",l.data.id);
+    const ids = (ln.data||[]).map(x=>x.voucher_id); if(ids.length){ const vs = await sb.from("acc_voucher_tbl").select("id,voucher_date,status").in("id",ids);
+      const ok = new Set((vs.data||[]).filter(x=>x.status!=="Cancelled" && String(x.voucher_date)===fyStart+"-01").map(x=>x.id));
+      (ln.data||[]).forEach(x=>{ if(ok.has(x.voucher_id)) v += (Number(x.dr)||0)-(Number(x.cr)||0); }); } }
+  return { v, src };
+}
+// the year: production (Excel history + closed app months + the open month so far), sales (books), WIP track
+async function ppYear(fyStart, months, B, openLinesSum){
+  const fy = ppFyOf(fyStart); const M = new Map((months||[]).map(m=>[m.month,m]));
+  const preBooks = !Object.keys(B.byMonth).some(k=>k<=fy.months[11] && k>=fy.months[0]);
+  let open = { v:0, src:"books" };
+  if(preBooks){ const o = M.get(ppPrev(fy.start)); open = { v: o && o.wip_close!=null ? Number(o.wip_close) : 0, src:"Excel (before the books)" }; }
+  else open = await ppFyOpening(fy.start);
+  let w = open.v; const rows = fy.months.map(m=>{ const r = M.get(m)||{}; const isOpen = r.status==="open";
+    const prod = isOpen ? (openLinesSum||0) : (r.production==null ? null : Number(r.production));
+    const sales = preBooks ? (r.sales_pre_books==null ? null : Number(r.sales_pre_books)) : (B.byMonth[m]!=null ? B.byMonth[m] : (r.status ? 0 : null));
+    const has = r.status || sales!=null; if(has){ w = w + (prod||0) - (sales||0); }
+    return { m, prod, sales, wip: has ? w : null, note:r.note||"", status:r.status||"", src: r.status==="history" ? "Excel" : r.status ? "app" : "" }; });
+  return { fy, open, rows, preBooks };
+}
+
+async function ppRouteMap(cns){   // route-card % per contract (all Sl Nos together)
+  const out = new Map(); if(!cns.length) return out;
+  const cards = await woIn("route_card_tbl","id,contract_number,qty,steps","contract_number",cns,150).catch(()=>[]); if(!cards.length) return out;
+  const cells = await woIn("route_cell_tbl","card_id,step_no,piece,mark","card_id",cards.map(c=>c.id),150).catch(()=>[]);
+  const byCard = new Map(); cells.forEach(c=>{ if(c.piece!=null && c.piece<0) return; if(!c.mark) return; const k = c.card_id+"|"+c.step_no; if(!byCard.has(k)) byCard.set(k,new Set()); byCard.get(k).add(c.piece); });
+  const acc = new Map(); cards.forEach(c=>{ const steps = (c.steps||[]).filter(s=>!s.off); const q = Math.max(1, Number(c.qty)||1); const tot = steps.length*q;
+    const dn = steps.reduce((n,st)=>n+Math.min(q, (byCard.get(c.id+"|"+st.n)||new Set()).size),0); const k = String(c.contract_number); const a = acc.get(k)||{ t:0, d:0 }; a.t += tot; a.d += dn; acc.set(k,a); });
+  acc.forEach((a,k)=>out.set(k, a.t ? Math.round(a.d*100/a.t) : 0)); return out;
+}
+async function ppFx(cns){ const out = new Map(); if(!cns.length) return out;
+  const e = await woIn("estimates","reference_number,po_price_fx,po_price_currency","reference_number",cns,150).catch(()=>[]);
+  e.forEach(x=>{ if(x.po_price_currency && x.po_price_currency!=="INR" && Number(x.po_price_fx)>0 && !out.has(String(x.reference_number))) out.set(String(x.reference_number), Number(x.po_price_fx)); }); return out; }
+
+async function ppLoad(){
+  const mr = await sb.from("prod_month_tbl").select("*").order("month"); if(mr.error){ if(ppMissing(mr.error)) return { missing:true }; throw mr.error; }
+  const months = mr.data||[]; const openM = (months.find(m=>m.status==="open")||{}).month || null;
+  const B = await ppBooks();
+  let lines = []; if(openM){ const lr = await sb.from("prod_month_line_tbl").select("*").eq("month",openM); if(lr.error) throw lr.error; lines = lr.data||[]; }
+  const OM = await omLoad(); const pend = OM.pend||[];
+  let calc = new Map(); try{ calc = (await delClockCalc(null)).out; }catch(e){}
+  const so = await fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,customer_name,status,basis_value,basis_currency,created_at"));
+  const soBy = new Map(so.map(s=>[String(s.contract_number), s]));
+  const bk = openM ? ppBooksByContract(B, openM) : { by:new Map(), linked:0, total:0, unlinked:0, after:new Map() };
+  const lineBy = new Map(lines.map(l=>[String(l.contract_number), l]));
+  const cns = Array.from(new Set([...pend.map(p=>String(p.cn)), ...lines.map(l=>String(l.contract_number)), ...Array.from(bk.by.keys())]));
+  const fx = await ppFx(cns); const route = await ppRouteMap(cns);
+  const pendBy = new Map(pend.map(p=>[String(p.cn), p]));
+  const rows = [], unsched = [];
+  cns.forEach(cn=>{ const p = pendBy.get(cn), s = soBy.get(cn)||{}, l = lineBy.get(cn)||{}, b = bk.by.get(cn);
+    const ccy = p ? p.ccy : (s.basis_currency||"INR"); const f = ccy && ccy!=="INR" ? (fx.get(cn)||null) : 1;
+    const shipped = b ? b.amt : 0;
+    const pendVal = p ? Number(p.val)||0 : 0; const pendInr = f ? pendVal*f : null;
+    const value = (pendInr!=null ? pendInr : 0) + shipped + (bk.after.get(cn)||0);   // still to ship today + shipped in the month and after it (books)
+    const stock = Number(l.stock_open)||0;
+    const c = calc.get(cn); const waiting = c && c.needC2 && !c.c2;
+    if(waiting && !stock && !shipped && !(Number(l.produced)>0)){ unsched.push({ cn, client:(p&&p.client)||s.customer_name||"", value: pendInr, ccy, c, since:(s.created_at||"").slice(0,10), adv: c.needAdv ? (c.advAt ? "received "+fmtDMY(c.advAt) : "awaited") : "no advance" }); return; }
+    const stage = p ? (p.sLabel||"") : (/clos/i.test(s.status||"") ? "Closed" : "Shipped / closed");
+    const closed = !p;
+    const pct = route.get(cn);
+    let sug = l.suggested!=null ? Number(l.suggested) : (PP_PRE.test(stage) || closed ? 0 : Math.max(0, Math.round((pct||0)*value/100) - stock));
+    if(shipped > stock + sug) sug = Math.round(shipped - stock);
+    const produced = l.produced!=null ? Number(l.produced) : sug;
+    rows.push({ cn, client:(p&&p.client)||s.customer_name||"", ccy, fxMissing: f==null, value, stock, shipped, docs: b ? b.docs : [], stage, closed, pct, sug, produced, reason:l.reason||"", saved: l.produced!=null, by:l.edited_by||"", draft: /draft/i.test(s.status||"") });
+  });
+  rows.sort((a,b)=>(b.value||0)-(a.value||0));
+  unsched.sort((a,b)=>(b.value||0)-(a.value||0));
+  let opening = null; if(openM){ const yc = await ppYear(ppFyOf(openM).start, months, B, 0); const pr = yc.rows.find(x=>x.m===ppPrev(openM)); opening = ppFyOf(openM).start===openM ? yc.open.v : (pr && pr.wip!=null ? pr.wip : null); }
+  return { months, openM, lines, B, bk, rows, unsched, opening, missing:false };
+}
+
+function ProductionPlanScreen({ user }){
+  const [D,setD] = useState(null); const [err,setErr] = useState(""); const [tab,setTab] = useState("m"); const [W,setW] = useState(null);
+  const [edits,setEdits] = useState({}); const [msg,setMsg] = useState(""); const [busy,setBusy] = useState(false); const [q,setQ] = useState(""); const [filt,setFilt] = useState("all");
+  const [fy,setFy] = useState(null); const [Y,setY] = useState(null); const [ask,setAsk] = useState(null);
+  const load = async()=>{ setErr(""); try{ const d = await ppLoad(); setD(d); setEdits({}); }catch(e){ setErr(e.message||String(e)); } };
+  useEffect(()=>{ load(); ppWho(user).then(setW); },[]);
+  const fyNow = D && !D.missing ? (D.openM || PP_FIRST_APP_MONTH) : PP_FIRST_APP_MONTH;
+  useEffect(()=>{ if(!D || D.missing) return; const start = fy || ppFyOf(fyNow).start; const sum = (D.rows||[]).reduce((n,r)=>n+(prodOf(r)||0),0);
+    ppYear(start, D.months, D.B, sum).then(setY).catch(e=>setErr(e.message||String(e))); },[D, fy]);
+  if(err) return h("div",{style:{padding:20,color:"#a3312a"}},"✗ "+err);
+  if(!D) return h("div",{style:{padding:20,color:colors.muted}},"Loading the production plan…");
+  if(D.missing) return h("div",{style:{padding:20,maxWidth:720,lineHeight:1.6}},h("b",null,"The production plan is not set up yet."),h("br"),"Run "+PP_SQL+" (and the data SQL that comes with it) in Supabase SQL Editor, then reload. A Super Admin can do this.");
+  const dirty = Object.keys(edits).length>0;
+  function prodOf(r){ const e = edits[r.cn]; return e && e.v!=="" && e.v!=null ? Number(e.v) : r.produced; }
+  const closeOf = (r)=> r.stock + (prodOf(r)||0) - r.shipped;
+  const balOf = (r)=> r.closed ? 0 : Math.max(0, r.value - r.stock - (prodOf(r)||0));
+  const full = (r)=> r.value>0 && r.stock + (prodOf(r)||0) >= r.value - 1;
+  const M = D.openM;
+  const opening = D.opening;
+  const S = (f)=> D.rows.reduce((n,r)=>n+(f(r)||0),0);
+  const stockSum = S(r=>r.stock), prodSum = S(r=>prodOf(r)), shipLinked = S(r=>r.shipped);
+  const salesMonth = M ? (D.B.byMonth[M]||0) : 0; const adj = opening!=null ? opening - stockSum : 0;
+  const closeTrack = opening!=null ? opening + prodSum - salesMonth : null;
+  const short = D.rows.filter(r=>r.shipped > r.stock + (prodOf(r)||0) + 1);
+  const pass = (r)=>{ const s = q.trim().toLowerCase(); if(s && !(r.cn+" "+r.client).toLowerCase().includes(s)) return false;
+    return filt==="all" || (filt==="made"&&prodOf(r)>0) || (filt==="part"&&prodOf(r)>0&&balOf(r)>0) || (filt==="ship"&&r.shipped>0) || (filt==="ready"&&full(r)&&closeOf(r)>0) || (filt==="zero"&&!prodOf(r)&&!r.stock) || (filt==="stock"&&r.stock>0) || (filt==="short"&&r.shipped>r.stock+(prodOf(r)||0)+1); };
+  const shown = D.rows.filter(pass);
+  const saveEdits = async()=>{ if(!W || !W.close){ noPermission("enter the month's production", PP_WHO_CLOSE); return false; }
+    const bad = Object.entries(edits).filter(([cn,e])=>{ const r = D.rows.find(x=>x.cn===cn); return r && Number(e.v)!==Number(r.sug) && !(e.why||r.reason||"").trim(); });
+    if(bad.length){ setMsg("✗ Give a reason where you changed the app's suggestion: "+bad.map(b=>b[0]).join(", ")+"."); return false; }
+    setBusy(true); const now = new Date().toISOString();
+    const rows = Object.entries(edits).map(([cn,e])=>{ const r = D.rows.find(x=>x.cn===cn)||{}; return { month:M, contract_number:cn, produced: Math.max(0,Number(e.v)||0), suggested: r.sug, stock_open: r.stock||0, reason:(e.why!=null?e.why:r.reason)||null, edited_by:W.me, edited_at:now }; });
+    const r = await sb.from("prod_month_line_tbl").upsert(rows, { onConflict:"month,contract_number" }); setBusy(false);
+    if(r.error){ setMsg("✗ "+r.error.message); return false; }
+    setMsg("✓ Saved "+rows.length+" line"+(rows.length>1?"s":"")+"."); await load(); return true; };
+  const accState = async(m)=>{ const p = await sb.from("acc_period_tbl").select("*").eq("month",m).maybeSingle(); return p.data||null; };
+  const lockedMsg = async(m)=>{ await loadPostPeople(true); const names = Array.from(new Set([...postHolders("finance_director"), ...postHolders("production_manager"), ...(await superAdminNames().catch(()=>[]))]));
+    return ppMon(m)+" is locked in Accounts › Period Close, so its WIP can't be posted. Ask "+(names.length?names.join(" or "):"a Super Admin")+" ("+postLabel("finance_director")+", "+postLabel("production_manager")+" or a Super Admin) to unlock it — the Unlock button is on this screen for them."; };
+  const unlockAcc = async(m)=>{ if(!W || !W.unlock){ noPermission("unlock "+ppMon(m)+" in Accounts", PP_WHO_REOPEN); return; }
+    const why = prompt("Why unlock "+ppMon(m)+" in Accounts? (shown in Period Close)"); if(!why || !why.trim()) return;
+    const r = await sb.from("acc_period_tbl").update({ status:"Open", unlock_reason:why.trim(), unlocked_by:W.me, unlocked_at:new Date().toISOString() }).eq("month",m);
+    if(r.error){ setMsg("✗ "+r.error.message); return; } try{ await accLog(user,"period",m,"unlock","Unlocked from Production plan: "+why.trim()); }catch(e){} setMsg("✓ "+ppMon(m)+" unlocked in Accounts."); };
+  const doClose = async(force)=>{ setMsg("");
+    if(!W || !W.close){ noPermission("close "+ppMon(M), PP_WHO_CLOSE); return; }
+    if(dirty){ const ok = await saveEdits(); if(!ok) return; }
+    const ap = await accState(M); if(ap && ap.status==="Locked"){ setAsk({ kind:"locked", text: await lockedMsg(M) }); return; }
+    if(short.length && !force){ setAsk({ kind:"short" }); return; }
+    setBusy(true);
+    try{ const d = D; const now = new Date().toISOString();
+      // save every line of the month as it stands (suggestions too), so the month is complete
+      const all = d.rows.map(r=>({ month:M, contract_number:r.cn, stock_open:r.stock||0, produced:Math.max(0,prodOf(r)||0), suggested:r.sug, reason:(edits[r.cn]&&edits[r.cn].why)||r.reason||null, edited_by: r.saved ? r.by : W.me, edited_at: now }));
+      let x = await sb.from("prod_month_line_tbl").upsert(all, { onConflict:"month,contract_number" }); if(x.error) throw x.error;
+      const prod = all.reduce((n,r)=>n+r.produced,0); const closeV = Math.round(((opening||0) + prod - salesMonth)*100)/100;
+      let fg = Math.round(d.rows.reduce((n,r)=>n+(full(r) ? Math.max(0, r.stock + (prodOf(r)||0) - r.shipped) : 0),0)*100)/100;
+      if(fg > closeV) fg = Math.max(0, closeV); const wipV = Math.round((closeV - fg)*100)/100;
+      // Accounts › Period Close: Work in Process + Finished Goods (Components and Sub-assemblies stay with Accounts)
+      const by = "Production close — "+W.me;
+      if(M >= STK_SPLIT_FROM){ x = await sb.from("acc_period_stock_tbl").upsert([{ month:M, type_code:"WIP", closing:wipV, by_user:by, at:now },{ month:M, type_code:"FG", closing:fg, by_user:by, at:now }], { onConflict:"month,type_code" }); if(x.error) throw x.error; }
+      const others = M >= STK_SPLIT_FROM ? await sb.from("acc_period_stock_tbl").select("type_code,closing").eq("month",M).in("type_code",["CMP","SUB"]) : { data:[] };
+      const oth = (others.data||[]).reduce((n,r)=>n+(Number(r.closing)||0),0);
+      x = await sb.from("acc_period_tbl").upsert({ month:M, wip_closing: Math.round((closeV+oth)*100)/100, wip_by:by, wip_at:now, wip_note:"From the Production close: opening "+ppR(opening)+" + production "+ppR(prod)+" − sales (books) "+ppR(salesMonth)+" = "+ppR(closeV)+(oth?" + Components/Sub-assemblies "+ppR(oth):"") }, { onConflict:"month" }); if(x.error) throw x.error;
+      x = await sb.from("prod_month_tbl").update({ status:"closed", production:prod, wip_close:closeV, fg_close:fg, wip_part:wipV, closed_by:W.me, closed_at:now }).eq("month",M); if(x.error) throw x.error;
+      // carry forward: what is made and not shipped opens the next month as stock
+      const N = ppNext(M); const nRow = d.months.find(z=>z.month===N); x = nRow ? await sb.from("prod_month_tbl").update({ status:"open" }).eq("month",N).neq("status","closed") : await sb.from("prod_month_tbl").insert({ month:N, status:"open" }); if(x.error) throw x.error;
+      const nx = await sb.from("prod_month_line_tbl").select("contract_number,produced,suggested,reason,edited_by,edited_at").eq("month",N); const have = new Map((nx.data||[]).map(r=>[String(r.contract_number),r]));
+      const carry = d.rows.map(r=>({ r, c: Math.max(0, Math.round((r.stock + (prodOf(r)||0) - r.shipped)*100)/100) })).filter(o=>o.c>0 || have.has(o.r.cn));
+      if(carry.length){ x = await sb.from("prod_month_line_tbl").upsert(carry.map(o=>{ const h0 = have.get(o.r.cn)||{}; return { month:N, contract_number:o.r.cn, stock_open:o.c, produced:h0.produced==null?null:h0.produced, suggested:h0.suggested==null?null:h0.suggested, reason:h0.reason||null, edited_by:h0.edited_by||null, edited_at:h0.edited_at||null }; }), { onConflict:"month,contract_number" }); if(x.error) throw x.error; }
+      try{ await accLog(user,"period",M,"wip from production","WIP & FG "+ppMon(M)+": "+ppR(closeV)+" (WIP "+ppR(wipV)+", FG "+ppR(fg)+") posted by the Production close"); }catch(e){}
+      try{ await logAudit("UPDATE","prod_month_tbl",M,"Production month closed: "+ppMon(M)+" production "+ppR(prod)+", WIP & FG "+ppR(closeV)+" posted to Accounts; balances carried to "+ppMon(N), W.me, null, null); }catch(e){}
+      setBusy(false); setAsk(null); setMsg("✓ "+ppMon(M)+" closed. WIP & FG "+ppL(closeV)+" posted to Accounts › Period Close (WIP "+ppL(wipV)+" · FG "+ppL(fg)+"). Balances carried to "+ppMon(N)+".");
+      await load();
+    }catch(e){ setBusy(false); setMsg("✗ Could not close: "+(e.message||e)+(ppMissing(e)?" — run "+PP_SQL+" first.":"")); } };
+  const reopen = async(m)=>{ if(!W || !W.reopen){ noPermission("reopen "+ppMon(m), PP_WHO_REOPEN); return; }
+    const nx = D.months.find(x=>x.month===ppNext(m)); if(nx && nx.status==="closed"){ alert(ppMon(ppNext(m))+" is already closed. Reopen "+ppMon(ppNext(m))+" first, then "+ppMon(m)+"."); return; }
+    const ap = await accState(m); if(ap && ap.status==="Locked"){ setAsk({ kind:"locked", text: await lockedMsg(m), m }); return; }
+    const why = prompt("Why reopen "+ppMon(m)+"? The WIP posted to Accounts is posted again when it is closed."); if(!why || !why.trim()) return;
+    const r = await sb.from("prod_month_tbl").update({ status:"open", reopened_by:W.me, reopened_at:new Date().toISOString(), reopen_reason:why.trim() }).eq("month",m);
+    if(r.error){ setMsg("✗ "+r.error.message); return; }
+    if(nx && nx.status==="open"){ await sb.from("prod_month_tbl").update({ status:"waiting" }).eq("month",ppNext(m)); }
+    try{ await logAudit("UPDATE","prod_month_tbl",m,"Production month reopened: "+why.trim(), W.me, null, null); }catch(e){}
+    setMsg("✓ "+ppMon(m)+" reopened."); load(); };
+  const exportXl = ()=>{ exportRowsToExcel([{label:"Contract",get:r=>r.cn},{label:"Client",get:r=>r.client},{label:"Stage",get:r=>r.stage},{label:"Order value (INR)",get:r=>Math.round(r.value)},{label:"Stock at start",get:r=>Math.round(r.stock)},{label:"Production this month",get:r=>Math.round(prodOf(r)||0)},{label:"App suggestion",get:r=>Math.round(r.sug)},{label:"Reason",get:r=>(edits[r.cn]&&edits[r.cn].why)||r.reason||""},{label:"Shipped (books)",get:r=>Math.round(r.shipped)},{label:"Stock at close",get:r=>Math.round(closeOf(r))},{label:"Still to make",get:r=>Math.round(balOf(r))}], shown, "Production "+(M||""), "Production_plan_"+(M||"")+".xlsx"); };
+  const pdf = ()=>{ try{ const { jsPDF } = window.jspdf; const doc = new jsPDF({ orientation:"landscape", unit:"mm", format:"a4" });
+      doc.setFontSize(14); doc.text("Production plan & WIP — "+(M?ppMon(M):""), 12, 14); doc.setFontSize(9); doc.text("Opening "+ppR(opening)+" · production "+ppR(prodSum)+" · sales (books) "+ppR(salesMonth)+" · closing "+ppR(closeTrack)+" · printed "+fmtDMY(new Date().toISOString().slice(0,10))+" by "+(user.username||""), 12, 20);
+      doc.autoTable({ startY:24, head:[["Contract","Client","Stage","Order value","Stock at start","Production","Shipped","Stock at close","Still to make"]], body: shown.map(r=>[r.cn, r.client, r.stage, ppR(r.value), ppR(r.stock), ppR(prodOf(r)), ppR(r.shipped), ppR(closeOf(r)), ppR(balOf(r))]), theme:"grid", styles:{ fontSize:8, cellPadding:1.5 }, headStyles:{ fillColor:[15,110,86], textColor:[255,255,255] } });
+      pdfShow(doc, "Production_plan_"+(M||"")+".pdf"); }catch(e){ setMsg("✗ Could not make the PDF: "+(e.message||e)); } };
+
+  const tile = (k,l,v,s)=> h("div",{key:k,onClick:()=>setFilt(k),style:{background:"#fff",border:"1px solid "+(filt===k?PP_TH.gd:PP_TH.line),outline:filt===k?"2px solid "+PP_TH.gd:"none",borderRadius:10,padding:"9px 12px",cursor:"pointer",minWidth:150,flex:1}},
+    h("div",{style:{fontSize:12,color:colors.muted,fontWeight:600}},l), h("div",{style:{fontSize:19,fontWeight:900,color:PP_TH.g}},v), h("div",{style:{fontSize:11.5,color:colors.muted}},s));
+  const th = { background:PP_TH.g, color:"#fff", textAlign:"left", fontSize:12.5, padding:"8px", position:"sticky", top:0 };
+  const td = { padding:"7px 8px", borderBottom:"1px solid #e4ece7", verticalAlign:"top", fontSize:13.5 };
+  const num = { ...td, textAlign:"right", whiteSpace:"nowrap" };
+  const tabBtn = (k,l,c)=> h("div",{key:k,"data-testid":"pp-tab-"+k,onClick:()=>setTab(k),style:{padding:"9px 16px",fontWeight:800,cursor:"pointer",borderRadius:"8px 8px 0 0",background:tab===k?PP_TH.gd:"transparent",color:tab===k?"#fff":PP_TH.g}}, l, c!=null ? h("span",{style:{marginLeft:6,fontSize:12,background:tab===k?"#fff":PP_TH.gl,color:PP_TH.g,borderRadius:10,padding:"0 7px"}},c) : null);
+  const chips = [["all","All"],["stock","Carried in"],["made","Made this month"],["part","Part done → next month"],["ready","Ready, not shipped"],["ship","Shipped"],["zero","Not started"],["short","Shipped more than made"]];
+
+  const monthView = !M ? h("div",{style:{padding:14,color:colors.muted}},"No month is open.") : h("div",null,
+    h("div",{style:{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:10}},
+      h("b",{style:{fontSize:16,color:PP_TH.g}},ppMon(M)+" — open"),
+      h("input",{"data-testid":"pp-q",value:q,onChange:e=>setQ(e.target.value),placeholder:"Contract or client…",style:{...inputStyle,width:230}}),
+      h("span",{style:{marginLeft:"auto",fontSize:12.5,color:colors.muted}},"Only ",h("b",null,"Production this month")," is entered — by the "+postLabel("production_manager")+" post or a Super Admin."),
+      h("button",{style:btnSecondary,onClick:exportXl},"Excel"), h("button",{style:btnSecondary,onClick:pdf},"PDF"),
+      h("button",{"data-testid":"pp-save",disabled:!dirty||busy,style:{...btnSecondary,opacity:dirty?1:0.5},onClick:saveEdits},dirty?"Save entries":"Saved"),
+      h("button",{"data-testid":"pp-close",disabled:busy,style:permBtnStyle(W&&W.close,btnPrimary),onClick:()=>doClose(false)},"🔒 Close "+ppMon(M))),
+    msg ? h("div",{"data-testid":"pp-msg",style:{margin:"6px 0 10px",fontWeight:700,color:/^✓/.test(msg)?PP_TH.g:"#a3312a"}},msg) : null,
+    h("div",{style:{display:"flex",gap:10,flexWrap:"wrap",marginBottom:10}},
+      tile("all","Opening WIP "+ppMon(M), ppL(opening), "the track: "+(Y?("FY "+Y.fy.label+" opening "+ppL(Y.open.v)+" (books)"):"")),
+      tile("made","Production this month", ppL(prodSum), "entered by the "+postLabel("production_manager")),
+      tile("ship","Sales (books)", ppL(salesMonth), "linked to orders "+ppL(shipLinked)+(Math.abs(salesMonth-shipLinked)>1?" · not linked "+ppL(salesMonth-shipLinked):"")),
+      tile("ready","Closing WIP & FG", ppL(closeTrack), "opening + production − sales"),
+      tile("part","Still to make", ppL(S(balOf)), D.rows.filter(r=>balOf(r)>0).length+" orders → next month"),
+      short.length ? tile("short","Shipped more than made", short.length, "raise the production or explain") : null),
+    Math.abs(adj)>1 ? h("div",{"data-testid":"pp-adj",style:{background:PP_TH.cream,border:"1px solid #e8cf7a",borderRadius:8,padding:"8px 12px",fontSize:13,color:"#5a4300",marginBottom:10}},
+      h("b",null,"Reconciliation: "),"the stock on the orders adds up to "+ppL(stockSum)+"; the books' track says "+ppL(opening)+" at the start of "+ppMon(M)+". The difference ("+ppL(adj)+") is carried as one line — the books win.") : null,
+    h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}, chips.map(([k,l])=>h("span",{key:k,onClick:()=>setFilt(k),style:{fontSize:12.5,fontWeight:700,padding:"4px 10px",borderRadius:14,border:"1px solid "+PP_TH.line,background:filt===k?PP_TH.g:"#fff",color:filt===k?"#fff":PP_TH.g,cursor:"pointer"}},l))),
+    h("div",{style:{fontSize:12,color:colors.muted,margin:"0 0 6px"}},h("span",{style:{display:"inline-block",width:12,height:12,background:PP_TH.green,border:"1px solid #9bd18a",marginRight:4,verticalAlign:-2}}),"Shipped this month (books)  ",h("span",{style:{display:"inline-block",width:12,height:12,background:PP_TH.cream,border:"1px solid #e8cf7a",margin:"0 4px 0 12px",verticalAlign:-2}}),"Made in full, not shipped  ",h("span",{style:{display:"inline-block",width:12,height:12,background:"#e6efff",border:"1px solid #9db8ef",margin:"0 4px 0 12px",verticalAlign:-2}}),"Part done — balance moves to "+ppMon(ppNext(M))),
+    h("div",{style:{overflowX:"auto"}}, h("table",{"data-testid":"pp-table",style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+PP_TH.line}},
+      h("thead",null,h("tr",null,["Contract · client","Stage in the app","Order value","Stock at start","Production this month","Shipped (books)","Stock at close","Still to make"].map((x,i)=>h("th",{key:i,style:{...th,textAlign:i>=2?"right":"left",background:i===4?PP_TH.gd:PP_TH.g}},x,i===4?h("span",{style:{color:"#ffb3ad"}}," *"):null)))),
+      h("tbody",null, shown.map(r=>{ const p = prodOf(r); const e = edits[r.cn]; const changed = e && Number(e.v)!==Number(r.sug); const bal = balOf(r);
+        const bg = r.shipped>0 ? PP_TH.green : full(r) && closeOf(r)>0 ? PP_TH.cream : p>0 && bal>0 ? "#f3f7ff" : "#fff";
+        return h("tr",{key:r.cn,"data-testid":"pp-row-"+r.cn,style:{background:bg}},
+          h("td",{style:td},h("b",null,r.cn),r.draft?h("span",{style:{fontSize:11,marginLeft:6,background:"#eceef1",borderRadius:9,padding:"1px 7px"}},"draft"):null,h("br"),r.client, r.fxMissing?h("div",{style:{fontSize:11.5,color:"#a3312a",fontWeight:700}},"⚠ no exchange rate on the OA — value can't be shown in ₹; correct the OA"):null),
+          h("td",{style:{...td,fontSize:12.5}},r.stage, r.pct!=null?h("div",{style:{fontSize:11.5,color:colors.muted}},"route cards "+r.pct+"%"):null),
+          h("td",{style:num},ppR(r.value)),
+          h("td",{style:num},r.stock?ppR(r.stock):"—"),
+          h("td",{style:{...num,background:"#f2faf5",minWidth:210}},
+            h("input",{"data-testid":"pp-in-"+r.cn,type:"number",min:0,value:e?e.v:(p==null?"":Math.round(p)),disabled:!(W&&W.close),onChange:ev=>{ const v = ev.target.value; setEdits(s=>({ ...s, [r.cn]:{ ...(s[r.cn]||{}), v } })); setMsg(""); },style:{...inputStyle,width:130,textAlign:"right",fontWeight:700,outline: r.shipped > r.stock + (p||0) + 1 ? "2px solid #c9372c" : "none"}}),
+            h("div",{style:{fontSize:11,color:colors.muted,whiteSpace:"normal"}},"suggested "+ppR(r.sug)+(r.saved && !e ? " · entered by "+(r.by||"") : "")),
+            (changed || (r.reason && !e)) ? h("input",{"data-testid":"pp-why-"+r.cn,placeholder:"Reason for the change *",value:e && e.why!=null ? e.why : r.reason,onChange:ev=>{ const why = ev.target.value; setEdits(s=>({ ...s, [r.cn]:{ ...(s[r.cn]||{ v: Math.round(p||0) }), why } })); },style:{...inputStyle,width:200,marginTop:3,fontSize:12}}) : null),
+          h("td",{style:num},r.shipped?ppR(r.shipped):"—", r.docs.length?h("div",{style:{fontSize:11,color:colors.muted}},r.docs.join(", ")):null),
+          h("td",{style:num},ppR(closeOf(r))),
+          h("td",{style:num}, r.closed ? h("span",{style:{fontSize:11.5,fontWeight:800,color:"#256b16"}},"order closed") : bal ? h("b",null,ppR(bal)) : h("span",{style:{fontSize:11.5,fontWeight:800,color:"#256b16"}},"nothing left"))); })),
+      h("tfoot",null,h("tr",{style:{background:PP_TH.gl,fontWeight:900}},h("td",{style:td,colSpan:2},"Total ("+shown.length+" of "+D.rows.length+")"),h("td",{style:num},ppR(shown.reduce((n,r)=>n+r.value,0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+r.stock,0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+(prodOf(r)||0),0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+r.shipped,0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+closeOf(r),0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+balOf(r),0))))))));
+
+  const unView = h("div",null,
+    h("div",{style:{background:PP_TH.gl,border:"1px solid "+PP_TH.line,borderRadius:8,padding:"9px 12px",fontSize:13,color:PP_TH.g,marginBottom:10}},"An order waits here while its OA needs a GAD or an ITP that has not reached Code 2 (Code 1 / All Cleared count too). It moves onto the schedule by itself when the last one gets Code 2 — the same rule that starts the committed delivery clock."),
+    h("table",{"data-testid":"pp-unsched",style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+PP_TH.line}},
+      h("thead",null,h("tr",null,["Contract · client","GAD","ITP","First advance","OA since","Value"].map((x,i)=>h("th",{key:i,style:{...th,textAlign:i===5?"right":"left"}},x)))),
+      h("tbody",null, D.unsched.map(u=>{ const st = (o)=> !o.need ? h("span",{style:{color:colors.muted}},"not needed") : o.at ? h("span",{style:{color:"#256b16",fontWeight:700}},"Code 2 ✓ "+fmtDMY(o.at)) : h("span",{style:{color:"#a3312a",fontWeight:700}},o.why);
+        return h("tr",{key:u.cn},h("td",{style:td},h("b",null,u.cn),h("br"),u.client),h("td",{style:td},st(u.c.gad)),h("td",{style:td},st(u.c.itp)),h("td",{style:td},u.adv),h("td",{style:td},u.since?fmtDMY(u.since):"—"),h("td",{style:num},u.value!=null?ppR(u.value):obsMoney(u.ccy,0))); }))));
+
+  const fyList = (()=>{ const s = new Set(["2023-04"]); (D.months||[]).forEach(m=>s.add(ppFyOf(m.month).start)); Object.keys(D.B.byMonth).forEach(m=>s.add(ppFyOf(m).start)); return Array.from(s).sort().reverse(); })();
+  const yearView = !Y ? h("div",{style:{padding:14,color:colors.muted}},"Working out the year…") : h("div",null,
+    h("div",{style:{display:"flex",gap:10,alignItems:"center",marginBottom:10,flexWrap:"wrap"}},
+      h("label",null,"Financial year ",h("select",{"data-testid":"pp-fy",value:Y.fy.start,onChange:e=>setFy(e.target.value),style:inputStyle}, fyList.map(s=>h("option",{key:s,value:s},"FY "+ppFyOf(s).label)))),
+      h("span",{style:{fontSize:12.5,color:colors.muted}},"Production: the Excel up to Oct 2026, then the month close · Sales: "+(Y.preBooks?"the Excel (before the books)":"the books (Manufacturing Sales)")+" · Opening WIP "+ppL(Y.open.v)+" ("+Y.open.src+")")),
+    h("table",{"data-testid":"pp-year",style:{borderCollapse:"collapse",width:"100%",maxWidth:900,background:"#fff",border:"1px solid "+PP_TH.line}},
+      h("thead",null,h("tr",null,["Month","Production","Sales","WIP & FG at month end",""].map((x,i)=>h("th",{key:i,style:{...th,textAlign:i>=1&&i<=3?"right":"left"}},x)))),
+      h("tbody",null, Y.rows.map(r=>h("tr",{key:r.m},
+        h("td",{style:td},ppMon(r.m)," ",r.src?h("span",{style:{fontSize:10.5,fontWeight:800,borderRadius:8,padding:"1px 6px",background:r.src==="app"?"#4caf50":"#eceef1",color:r.src==="app"?"#fff":"#44546f"}},r.status==="open"?"open":r.src):null),
+        h("td",{style:num},r.prod==null ? (r.status ? h("span",{style:{color:"#a3312a"}},"not recorded") : "—") : ppL(r.prod)),
+        h("td",{style:num},r.sales==null?"—":ppL(r.sales)),
+        h("td",{style:num},r.wip==null?"—":ppL(r.wip)),
+        h("td",{style:{...td,fontSize:12,color:colors.muted}},r.note, (r.status==="closed" && W && W.reopen) ? h("button",{style:{...btnSmall,marginLeft:6},onClick:()=>reopen(r.m)},"Reopen") : null)))),
+      h("tfoot",null,h("tr",{style:{background:PP_TH.gl,fontWeight:900}},h("td",{style:td},"FY "+Y.fy.label),h("td",{style:num},ppL(Y.rows.reduce((n,r)=>n+(r.prod||0),0))),h("td",{style:num},ppL(Y.rows.reduce((n,r)=>n+(r.sales||0),0))),h("td",{style:num},ppL((Y.rows.filter(r=>r.wip!=null).slice(-1)[0]||{}).wip)),h("td",{style:td})))),
+    h("div",{style:{marginTop:12,maxWidth:900}}, h(PpYearChart,{ rows:Y.rows })));
+
+  return h("div",{style:{padding:"14px 18px",maxWidth:1400}},
+    h("div",{style:{display:"flex",alignItems:"flex-end",gap:10,flexWrap:"wrap"}},
+      h("div",null,h("div",{style:{fontSize:23,fontWeight:900,color:PP_TH.g}},"📅 Production plan & WIP"),
+        h("div",{style:{color:colors.muted,fontSize:13,margin:"3px 0 10px"}},"The month's schedule, the orders waiting for Code 2, and the year's production, sales and WIP. Sales and the year's opening WIP come from the books; the Production Head closes each month and the WIP goes to Accounts straight away."))),
+    h("div",{style:{display:"flex",gap:4,borderBottom:"3px solid "+PP_TH.line,marginBottom:12}}, tabBtn("m","Monthly schedule",D.rows.length), tabBtn("u","Unscheduled — Code 2 awaited",D.unsched.length), tabBtn("y","Year view — production · sales · WIP")),
+    tab==="m" ? monthView : tab==="u" ? unView : yearView,
+    ask ? h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,.35)",zIndex:2000,display:"flex",alignItems:"center",justifyContent:"center"}},
+      h("div",{"data-testid":"pp-ask",style:{background:"#fff",borderRadius:10,padding:18,maxWidth:620,width:"92%",boxShadow:"0 10px 40px rgba(0,0,0,.3)"}},
+        ask.kind==="locked" ? [h("b",{key:1,style:{fontSize:16,color:"#a3312a"}},"🔒 Locked in Accounts"), h("div",{key:2,style:{margin:"10px 0",lineHeight:1.55}},ask.text),
+          h("div",{key:3,style:{display:"flex",gap:8,justifyContent:"flex-end"}}, W && W.unlock ? h("button",{style:btnPrimary,onClick:async()=>{ await unlockAcc(ask.m||M); setAsk(null); }},"Unlock "+ppMon(ask.m||M)+" in Accounts") : null, h("button",{style:btnSecondary,onClick:()=>setAsk(null)},"OK"))]
+        : [h("b",{key:1,style:{fontSize:16,color:"#a3312a"}},"These orders shipped more than they had made"),
+          h("div",{key:2,style:{margin:"10px 0",fontSize:13.5,lineHeight:1.5}},"Nothing ships unless it was made, so the production this month is probably short:",
+            h("ul",null, short.map(r=>h("li",{key:r.cn},h("b",null,r.cn)," "+r.client+": stock "+ppR(r.stock)+" + production "+ppR(prodOf(r))+" < shipped "+ppR(r.shipped)))),
+            "Raise the production on these lines, or close anyway if the books' sale value is above the order value (price or exchange-rate difference)."),
+          h("div",{key:3,style:{display:"flex",gap:8,justifyContent:"flex-end"}}, h("button",{style:btnSecondary,onClick:()=>{ setAsk(null); setFilt("short"); }},"Go back and correct"), h("button",{"data-testid":"pp-close-anyway",style:btnPrimary,onClick:()=>doClose(true)},"Close anyway"))])) : null);
+}
+function PpYearChart({ rows }){
+  const ref = useRef(null);
+  useEffect(()=>{ const c = ref.current; if(!c) return; const ctx = c.getContext("2d"); const Wd = c.width = c.clientWidth*2, Ht = c.height = 440; ctx.clearRect(0,0,Wd,Ht);
+    const vals = rows.flatMap(r=>[r.prod||0, r.sales||0, Math.max(0,r.wip||0)]); const mx = Math.max(1, ...vals); const pad = 70, bw = (Wd-pad-20)/rows.length;
+    ctx.font = "22px sans-serif"; ctx.fillStyle = "#5e6c84";
+    for(let i=0;i<=4;i++){ const y = Ht-50-(Ht-90)*i/4; ctx.fillText((mx*i/4/1e5).toFixed(0)+" L", 4, y+6); ctx.strokeStyle = "#eef1ee"; ctx.beginPath(); ctx.moveTo(pad,y); ctx.lineTo(Wd-10,y); ctx.stroke(); }
+    rows.forEach((r,i)=>{ const x = pad+i*bw; const hp = (r.prod||0)/mx*(Ht-90), hs = (r.sales||0)/mx*(Ht-90);
+      ctx.fillStyle = "#0f6e56"; ctx.fillRect(x+bw*0.12, Ht-50-hp, bw*0.33, hp); ctx.fillStyle = "#9bd18a"; ctx.fillRect(x+bw*0.5, Ht-50-hs, bw*0.33, hs);
+      ctx.fillStyle = "#5e6c84"; ctx.fillText(ppMon(r.m).slice(0,3), x+bw*0.2, Ht-20); });
+    ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 4; ctx.beginPath(); let st = false;
+    rows.forEach((r,i)=>{ if(r.wip==null) return; const x = pad+i*bw+bw/2, y = Ht-50-Math.max(0,r.wip)/mx*(Ht-90); if(!st){ ctx.moveTo(x,y); st = true; } else ctx.lineTo(x,y); }); ctx.stroke();
+    ctx.fillStyle="#0f6e56"; ctx.fillRect(Wd-420,12,22,16); ctx.fillStyle="#172b4d"; ctx.fillText("Production",Wd-390,27); ctx.fillStyle="#9bd18a"; ctx.fillRect(Wd-260,12,22,16); ctx.fillStyle="#172b4d"; ctx.fillText("Sales",Wd-230,27); ctx.fillStyle="#d4a017"; ctx.fillRect(Wd-150,18,22,4); ctx.fillStyle="#172b4d"; ctx.fillText("WIP",Wd-120,27);
+  },[rows]);
+  return h("canvas",{ref,style:{width:"100%",height:220,background:"#fff",border:"1px solid "+PP_TH.line,borderRadius:8}});
+}
+
 function KeyOrdersScreen({ user }){
   const [D,setD] = useState(null); const [err,setErr] = useState(""); const [tab,setTab] = useState("hit"); const [win,setWin] = useState(7);
   const [can,setCan] = useState(false); const [open,setOpen] = useState(null); const [q,setQ] = useState(""); const [sel,setSel] = useState([]); const [msg,setMsg] = useState(""); const [busy,setBusy] = useState(false);
@@ -64934,7 +65241,7 @@ function App() {
     tab==="my_orders_flow"?h(MyOrdersFlow,{user:uTab}):   // 2026-11-18T03:00:00Z
     tab==="order_flow"?h(OrderFlowScreen,{user:uTab,dept:""}):
     tab==="os_gateways"?h(OrderStatusBoard,{key:"osgw",user:uTab,sessionCompany,startView:"gw"}):   // 2026-11-21T09:00:00Z
-    tab==="stage_audit"?h(StageAuditScreen,{user:uTab}): tab==="os_by_stage"?h(OrdersByStageScreen,{user:uTab}): tab==="key_orders"?h(KeyOrdersScreen,{user:uTab}): CHASE_TAB_KIND[tab]?h(ChaseLettersListScreen,{key:tab,user:uTab,kind:CHASE_TAB_KIND[tab],onGoToTab:setTab}):   // 2026-11-23T12:00:00Z
+    tab==="stage_audit"?h(StageAuditScreen,{user:uTab}): tab==="os_by_stage"?h(OrdersByStageScreen,{user:uTab}): tab==="key_orders"?h(KeyOrdersScreen,{user:uTab}): tab==="prod_plan"?h(ProductionPlanScreen,{user:uTab}): CHASE_TAB_KIND[tab]?h(ChaseLettersListScreen,{key:tab,user:uTab,kind:CHASE_TAB_KIND[tab],onGoToTab:setTab}):   // 2026-11-23T12:00:00Z
     tab==="os_gateways_acc"?h(OrderStatusBoard,{key:"osgwacc",user:uTab,sessionCompany,startView:"gw",startGw:12}):
     tab==="os_gateways_pur"?h(OrderStatusBoard,{key:"osgwpur",user:uTab,sessionCompany,startView:"gw",startGw:6}):
     tab==="os_gateways_pm"?h(OrderStatusBoard,{key:"osgwpm",user:uTab,sessionCompany,startView:"gw",startGw:7}):
@@ -108665,6 +108972,7 @@ function StkTypeDialog({ C, A, user, month, onDone, onCancel }){
   const [inv,setInv] = useState(null);   // 349: Raw Material and BOI read from the inventory (the month before the live date: the opening count)
   useEffect(()=>{ let off = false; imtPeriodClosing(month).then(x=>{ if(off || !x) return; setInv(x); setV(s=>({ ...s, ...(types.some(t=>t.code==="RM") ? { RM:String(x.RM) } : {}), ...(types.some(t=>t.code==="BOI") ? { BOI:String(x.BOI) } : { RM:String(accR2(x.RM+x.BOI)) }) })); }); return ()=>{ off = true; }; },[month]);
   const invLocked = (code)=> !!inv && (code==="RM" || code==="BOI");
+  const prodLocked = (code)=> /^Production/.test((P && P.wip_by)||"") && (code==="WIP" || code==="FG");   // 2026-12-08T08:00:00Z
   const may = (grp)=> grp==="rm" ? !!A.close : !!A.wip;
   const num = (s)=> s===""||s==null ? null : accR2(Number(String(s).replace(/[^\d.-]/g,""))||0);
   const sum = (grp)=> accR2(types.filter(t=>t.grp===grp).reduce((n,t)=>n+(num(v[t.code])||0),0));
@@ -108696,8 +109004,8 @@ function StkTypeDialog({ C, A, user, month, onDone, onCancel }){
         h("div",{style:{fontSize:12.5,fontWeight:700}}, STK_GROUPS[g], !may(g) ? h("span",{style:{fontWeight:400,color:colors.muted}}," — "+(g==="rm"?"the Finance & Accounts Manager enters these":"the Finance Director or a super admin enters these")) : null),
         types.filter(t=>t.grp===g).map(t=>h("label",{key:t.code,style:{display:"flex",alignItems:"center",gap:8,margin:"5px 0",fontSize:12.5}},
           h("span",{style:{width:200}}, t.name, h("span",{style:{color:colors.muted,fontSize:11}}," ("+(t.value_rule==="cost"?"cost":"selling value")+")")),
-          h("input",{"data-testid":"stk-"+t.code,value:v[t.code],disabled:!may(g) || invLocked(t.code),title:invLocked(t.code)?"From the inventory — read-only":"",onChange:e=>{ const x = e.target.value; setV(s=>({ ...s, [t.code]:x })); },style:{...inputStyle,width:170,textAlign:"right",background:invLocked(t.code)?"#eef6f1":"#fff"}}),
-          invLocked(t.code) ? h("span",{style:{fontSize:11,color:"#0f6b4f"}},"from the inventory") : null)),
+          h("input",{"data-testid":"stk-"+t.code,value:v[t.code],disabled:!may(g) || invLocked(t.code) || prodLocked(t.code),title:invLocked(t.code)?"From the inventory — read-only":prodLocked(t.code)?"From the Production close — read-only (reopen the month in Production › Production plan & WIP to change it)":"",onChange:e=>{ const x = e.target.value; setV(s=>({ ...s, [t.code]:x })); },style:{...inputStyle,width:170,textAlign:"right",background:invLocked(t.code)?"#eef6f1":"#fff"}}),
+          invLocked(t.code) ? h("span",{style:{fontSize:11,color:"#0f6b4f"}},"from the inventory") : prodLocked(t.code) ? h("span",{style:{fontSize:11,color:"#0f6b4f"}},"from the Production close") : null)),
         g==="rm" && inv ? h("div",{"data-testid":"stk-inv-note",style:{fontSize:11.5,color:"#0f6b4f",margin:"2px 0 4px"}},"Raw Material and BOI are read from the inventory ("+inv.how+"), not typed."+(inv.prov ? " "+inv.prov+" lot"+(inv.prov===1?" is":"s are")+" still provisional (rate not approved) and counted at its present rate." : "")) : null,
         h("div",{style:{fontSize:12,textAlign:"right",fontWeight:700}},"Total "+accInr(sum(g)), !split ? h("span",{style:{fontWeight:400,color:colors.muted}}," · closing entered: "+accInr(g==="rm"?P.rm_closing:P.wip_closing)) : null))),
       split && A.wip ? h("label",{style:{display:"block",fontSize:11.5,color:colors.muted,marginTop:4}},"Note on WIP & FG (optional)",h("input",{value:note,onChange:e=>setNote(e.target.value),style:{...inputStyle,marginTop:3}})) : null,
@@ -108804,7 +109112,7 @@ function AccPeriodClose({ user, A, C, onChanged }){
             h("td",{style:{...accTd,whiteSpace:"nowrap"}}, isFirst ? null : [
               !locked && m>=STK_SPLIT_FROM ? h("button",{key:"stk","data-testid":"stk-open-"+m,style:permBtnStyle(A.close||A.wip,btnSmall),onClick:()=>{ if(!(A.close||A.wip)){ noPermission("enter the closing stock", ACC_WHO.full); return; } setStk(m); }}, stkMissing(C, m).length ? "Enter stock by type ("+stkMissing(C, m).length+" left)" : "Change stock by type") : null,   // 346
               !locked && m<STK_SPLIT_FROM ? h("button",{key:"rm",style:permBtnStyle(A.close,btnSmall),onClick:()=>{ if(!A.close){ noPermission("enter the Raw Material closing stock", ACC_WHO.full); return; } setDlg({ m, kind:"rm" }); }}, accProvisional(p)?"Enter RM stock":"Change RM stock") : null,
-              !locked && m<STK_SPLIT_FROM ? h("button",{key:"wip",style:permBtnStyle(A.wip,{...btnSmall,marginLeft:4}),onClick:()=>{ if(!A.wip){ noPermission("enter the WIP & FG closing", ACC_WHO.fdOnly); return; } setDlg({ m, kind:"wip" }); }}, p.wip_closing===null||p.wip_closing===undefined?"Enter WIP & FG":"Change WIP & FG") : null,
+              !locked && m<STK_SPLIT_FROM ? h("button",{key:"wip",style:permBtnStyle(A.wip,{...btnSmall,marginLeft:4}),onClick:()=>{ if(/^Production/.test(p.wip_by||"")){ alert("The WIP & FG closing for "+accMonthLabel(m)+" comes from the Production close ("+p.wip_by+") and can't be changed here.\n\nTo change it, the "+postLabel("production_manager")+", the "+postLabel("finance_director")+" or a Super Admin reopens the month in Production › 📅 Production plan & WIP and closes it again."); return; } if(!A.wip){ noPermission("enter the WIP & FG closing", ACC_WHO.fdOnly); return; } setDlg({ m, kind:"wip" }); }}, p.wip_closing===null||p.wip_closing===undefined?"Enter WIP & FG":"Change WIP & FG") : null,
               !locked && m<STK_SPLIT_FROM && m>="2026-04" && p.wip_closing!=null ? h("button",{key:"sp","data-testid":"stk-split-"+m,style:{...btnSmall,marginLeft:4},onClick:()=>setStk(m)}, stkHasSplit(C, m) ? "Split ✓" : "Split by type") : null,
               !locked ? h("button",{key:"lk",style:permBtnStyle(A.lock,{...btnSmall,marginLeft:4}),onClick:()=>doLock(m)},"Lock month") : null,
               locked ? h("button",{key:"ul",style:permBtnStyle(A.unlock,btnSmall),onClick:()=>{ if(!A.unlock){ noPermission("unlock a month", ACC_WHO.fdOnly); return; } setUnl(m); }},"Unlock") : null ])); }), "none")),
