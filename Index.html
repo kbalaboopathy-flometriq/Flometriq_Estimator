@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-08T04:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-08T05:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4202,6 +4202,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
     addSub("Accounts", "Billing", { key:"chase_pay", label:"📨 Chase letters — payment" });
     addSub("QC", "Quality", { key:"chase_qc", label:"📨 RFI reminders" });
     addSub("QC", "Quality", { key:"mtc_awaited", label:"🧪 MTC awaited" });   // 2026-11-27T05:00:00Z
+    if(korHeadPosts().some(k=>holds(k))){ addSub("Order Status", "Review", { key:"key_orders", label:"★ Key orders review" }); addSub("Tasks", "Tasks", { key:"key_orders", label:"★ Key orders review" }); }   // 2026-12-08T05:00:00Z: Super Admins + department heads
     // 2026-12-07T10:00:00Z: the QC working screens follow the QC posts (QC Manager, QC Engineer, Welding Inspector), whatever the login type
     if(holds("qc") || holds("qc_engineer") || holds("welding_inspector")){
       if(!visibleGroups.some(g=>g.label==="QC")){ const pi = visibleGroups.findIndex(g=>g.label==="Production"); const qg = { label:"QC", subgroups:[] }; if(pi>=0) visibleGroups.splice(pi,0,qg); else visibleGroups.push(qg); }
@@ -39262,6 +39263,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"8 Dec 2026", summary:"Built on 2026-12-08T05:00:00Z, on top of 2026-12-08T04:00:00Z. SQL: structure_key_orders_2026-12-08.sql (both companies); Flometriq also key_orders_picks_FLOMETRIQ_2026-12-08.sql. ★ KEY ORDERS REVIEW (Order Status › Review, and Tasks next to Order Processing Review): three lists — Delivery hit (delivery passed, or due within 7 / 30 / 60 days), 3.2 orders, Picked by Super Admin (tick several contracts, they stay until removed). Each row: delivery light and days late/left, stage and who holds it, last review. Review (Super Admins and department heads): decision, optional action with owner post and due date — the action becomes a task card for the post holder. Super Admins remove a review any time (Remove review); it stays in the history, marked removed. Excel and PDF (preview) of the list." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T04:00:00Z, on top of 2026-12-07T10:00:00Z. SQL: structure_issue_screenshots_2026-12-08.sql (both companies). REPORT AN ISSUE: paste a screenshot straight in — take it (PrtScn or Win+Shift+S) and press Ctrl+V in the form, or Pick a picture; up to 3 per issue, shrunk before saving. The Drive link is now optional (for a video or a long file). ISSUES: a 📷 shows which issues have a screenshot; Detail shows them, click to enlarge. A screenshot is deleted the moment its issue is closed (Fixed etc.) — no picture history is kept." },
   { date:"7 Dec 2026", summary:"Built on 2026-12-07T10:00:00Z, on top of 2026-12-07T09:00:00Z. No new SQL. QC MENU BY POST: whoever holds the QC Manager, QC Engineer or Welding Inspector post now sees the QC working screens in the QC menu — Incoming inspection, In-process reports, RFI route cards & QC packages, QC owners, Dossiers (plus Serial Number Register and QC Templates) — whatever their login type. Before, only admins saw them. QC OWNERS: QC Engineers and Welding Inspectors see it view only, with a note naming who can change it (QC Manager or a Super Admin)." },
   { date:"7 Dec 2026", summary:"Built on 2026-12-07T09:00:00Z, on top of 2026-12-07T07:00:00Z. No new SQL. ROLLS: a GRN line in sq ft / sq m (perforated sheet, mesh, wedge wire …) asks the No. of rolls / sheets and the length × width (mm) of each — one tag per roll or sheet; the sizes go into stock with the tag (piece size, like a plate) so the cutting plan cuts from them; the measured area is compared with the line (more than 2 % apart asks a confirm; stock takes the billed qty, shared by area). HELP BOXES: \"What this PO still needs\" on a Draft PO (header, every line, master requests, material certificate), \"What this Purchase BOM still needs\" (every line issue, red Production BOM lines), \"What this DC still needs\" (quantities, serials, boxes, readiness, despatch details) — each updates as you fill. STORES TRAINING: the Stores guide is now a full guide like CRM and QC — 13 steps from the GRN to the gate pass with every roadblock (tag per piece, Kg pieces, rolls, MTC awaited, Heat No, still-needs box, no-bill code, old-dated GRNs), voice tour, English / Tamil, 20-question quiz, certificate. Pictures: training/stores_s01 … s16 (to follow)." },
@@ -60400,6 +60402,161 @@ function BoltingCalcHistoryViewer({ user }){
    The badge on next login reuses notifications_tbl — the table the Owner
    Alert banner already uses. No second notification mechanism. */
 
+
+// ===================== 2026-12-08T05:00:00Z: ★ Key orders review (Order Status) =====================
+// Three lists: Delivery hit (past + due within 7 / 30 / 60 days), 3.2 orders, Picked by Super Admin (stays until removed).
+// Reviews: Super Admins and department heads (by post). A review with an action makes a task card for the owner post.
+// Super Admins pick / remove contracts and delete reviews; a deleted review stays in the history, marked removed.
+const KOR_SQL = "structure_key_orders_2026-12-08.sql";
+const korMissing = (e)=> /key_order_/.test(String((e&&e.message)||e||""));
+const korHeadPosts = ()=> Array.from(new Set(DEPT_HEAD_POST.map(x=>x[1])));
+async function korCanReview(user){ if(user && user.role==="super_admin") return true; try{ const m = await myPostKeys(user); return korHeadPosts().some(k=>(m.keys||[]).includes(k)); }catch(e){ return false; } }
+async function korCardMake(postKey, cn, client, title, due, note, by){
+  await loadPostPeople(true); let n = (postHolders(postKey)||[])[0] || null; let fallback = false;
+  if(!n){ n = ((await superAdminNames())||[])[0] || null; fallback = true; }
+  if(!n) return { id:null, who:null, fallback };
+  let dept = null; try{ const { data: e } = await sb.from("employee_tbl").select("department").eq("employee_name",n).limit(1).maybeSingle(); dept = (e && e.department)||null; }catch(x){}
+  const row = { title, assignee:n, department:dept, labels:["Order Status","Key orders review"], links:[], ref:String(cn), customer:client||null, created_by:by||"App", status:"open", checklists:[], due_date:due||null, notes:note, post_key:postKey||null };
+  let { data: t, error } = await sb.from("task_tbl").insert(row).select().single();
+  if(error && /post_key/.test(error.message||"")){ delete row.post_key; ({ data: t, error } = await sb.from("task_tbl").insert(row).select().single()); }
+  if(error) return { id:null, who:n, fallback, err:error.message };
+  try{ await taskLog(t.id, by||"App", "Made from ★ Key orders review: "+title); }catch(x){}
+  try{ await notifyPeople([n], "★ Key orders review — "+cn+(client?" "+client:"")+": "+title+(due?" (due "+fmtDMY(due)+")":""), "order_status", { kind:"open", open:{ contract:String(cn) }, group:"kor:"+cn+":"+t.id }); }catch(x){}
+  return { id:t.id, who:n, fallback };
+}
+async function korLoad(){
+  try{ await delEffCheck(); }catch(e){}
+  const [O, sos, mtcs, pk, rv, posts] = await Promise.all([
+    omLoad(),
+    fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,customer_name,status")),
+    fetchPaged(()=>sb.from("contract_mtc_tbl").select("*")).catch(()=>[]),
+    sb.from("key_order_pick_tbl").select("*"),
+    sb.from("key_order_review_tbl").select("*").order("reviewed_at",{ascending:false}).limit(1000),
+    sb.from("post_tbl").select("post_key,label,sort_order").order("sort_order") ]);
+  const missing = (pk && pk.error && korMissing(pk.error)) || (rv && rv.error && korMissing(rv.error));
+  const soBy = new Map((sos||[]).map(x=>[String(x.contract_number), x])); const mBy = new Map((mtcs||[]).map(m=>[String(m.contract_number), m]));
+  const today = ohToday(); const dayN = (d)=> d ? Math.round((Date.parse(d)-Date.parse(today))/86400000) : null;
+  try{ await loadPostPeople(); }catch(e){}
+  const withOf = new Map(); const withFor = async(k)=>{ if(withOf.has(k)) return withOf.get(k); let n = ""; try{ const col = OSP_COLS.find(c=>c.k===k); n = col ? (await ospNames(col)).join(", ") : (OBS_POSTS[k]||[]).flatMap(p=>postHolders(p)).join(", "); }catch(e){} withOf.set(k, n); return n; };
+  const rows = new Map();
+  for(const p of (O.pend||[])){ const cn = String(p.cn); const so = soBy.get(cn)||{}; const d = p.del && p.del.delivery_date ? String(p.del.delivery_date).slice(0,10) : "";
+    rows.set(cn, { cn, client:p.client||so.customer_name||"", ccy:p.ccy, val:p.val, approx:p.approx, sKey:p.sKey, stage: OBS_LABEL[p.sKey] || p.sLabel || p.sKey || "", with: await withFor(p.sKey),
+      d, days: dayN(d), state: p.del && p.del.delivery_state, hold: !!(p.x && p.x.hold), is32: qcHeavy(so, mBy.get(cn)).is32, onBoard:true }); }
+  const picks = (pk && !pk.error && pk.data) || [];
+  picks.forEach(x=>{ const cn = String(x.contract_number); if(rows.has(cn)) return; const so = soBy.get(cn)||{};
+    rows.set(cn, { cn, client:so.customer_name||"", ccy:"", val:null, stage: so.status ? "Not on the pending board — status "+so.status : "Contract not found", with:"", d:"", days:null, is32: qcHeavy(so, mBy.get(cn)).is32, onBoard:false }); });
+  const reviews = (rv && !rv.error && rv.data) || [];
+  const last = new Map(); reviews.forEach(r=>{ if(r.removed_at) return; const k = String(r.contract_number); if(!last.has(k)) last.set(k, r); });
+  const open = (sos||[]).filter(qcOpenSo).map(x=>({ cn:String(x.contract_number), client:x.customer_name||"" })).sort((a,b)=>b.cn.localeCompare(a.cn));
+  return { rows, picks: new Set(picks.map(x=>String(x.contract_number))), reviews, last, posts:(posts && posts.data)||[], open, missing, today };
+}
+function KeyOrdersScreen({ user }){
+  const [D,setD] = useState(null); const [err,setErr] = useState(""); const [tab,setTab] = useState("hit"); const [win,setWin] = useState(7);
+  const [can,setCan] = useState(false); const [open,setOpen] = useState(null); const [q,setQ] = useState(""); const [sel,setSel] = useState([]); const [msg,setMsg] = useState(""); const [busy,setBusy] = useState(false);
+  const [f,setF] = useState({ dec:"", act:"", post:"", due:"" }); const [saved,setSaved] = useState(""); const [histAll,setHistAll] = useState(false);
+  const SA = user?.role==="super_admin";
+  const load = async()=>{ setErr(""); try{ setD(await korLoad()); }catch(e){ setErr(e.message||String(e)); } };
+  useEffect(()=>{ load(); korCanReview(user).then(setCan); },[]);
+  if(err) return h("div",{style:{padding:20,color:colors.danger}},"Could not load the key orders: "+err);
+  if(!D) return h("div",{style:{padding:20,color:colors.muted}},"Reading the open orders, delivery dates and reviews…");
+  const all = Array.from(D.rows.values());
+  const L = { hit: all.filter(r=>r.onBoard && r.d && r.days!=null && r.days<=win), c32: all.filter(r=>r.onBoard && r.is32), pick: all.filter(r=>D.picks.has(r.cn)) };
+  const shown = (L[tab]||[]).slice().sort((a,b)=>((a.days==null?9999:a.days)-(b.days==null?9999:b.days)) || a.cn.localeCompare(b.cn));
+  const light = (r)=> r.days==null ? "#9a978b" : r.days<0 ? "#c0392b" : r.days<=7 ? "#c77c0e" : "#1f8a5b";
+  const dtxt = (r)=> r.hold ? "on hold" : r.days==null ? "no delivery date" : r.days<0 ? (-r.days)+" day"+(r.days===-1?"":"s")+" late" : r.days===0 ? "due today" : r.days+" day"+(r.days===1?"":"s")+" left";
+  const pillS = (bg,fg)=>({ background:bg, color:fg, borderRadius:5, padding:"1px 7px", fontSize:11.5, whiteSpace:"nowrap" });
+  const th = (x)=> h("th",{key:x,style:{textAlign:"left",fontSize:11.5,color:colors.muted,background:"#f4f2ea",padding:"6px 8px",borderBottom:"1px solid "+colors.border}},x);
+  const td = (x,st)=> h("td",{style:{padding:"7px 8px",borderBottom:"1px solid "+colors.border,fontSize:12.5,verticalAlign:"top",...(st||{})}},x);
+  const addPicks = async()=>{ if(!SA){ setMsg("✗ Only a Super Admin ("+saNamesTxt()+") adds contracts to this list."); return; } if(!sel.length){ setMsg("Tick at least one contract first."); return; }
+    setBusy(true); const r = await sb.from("key_order_pick_tbl").upsert(sel.map(cn=>({ contract_number:cn, added_by:user.username, added_at:new Date().toISOString() })),{ onConflict:"contract_number" }); setBusy(false);
+    if(r.error){ setMsg("✗ "+(korMissing(r.error) ? "Run "+KOR_SQL+" first." : r.error.message)); return; } setMsg("✓ Added "+sel.length+"."); setSel([]); setQ(""); load(); };
+  const removePick = async(cn)=>{ if(!SA){ setMsg("✗ Only a Super Admin ("+saNamesTxt()+") removes contracts from this list."); return; } if(!confirm("Take "+cn+" off the picked list? Its reviews stay in the history.")) return;
+    const r = await sb.from("key_order_pick_tbl").delete().eq("contract_number",cn); if(r.error){ setMsg("✗ "+r.error.message); return; } setMsg("✓ "+cn+" taken off the list."); load(); };
+  const delReview = async(rv)=>{ if(!SA){ setMsg("✗ Only a Super Admin ("+saNamesTxt()+") deletes a review."); return; } if(!confirm("Delete this review of "+rv.contract_number+"? It stays in the history, marked removed.")) return;
+    const r = await sb.from("key_order_review_tbl").update({ removed_by:user.username, removed_at:new Date().toISOString() }).eq("id",rv.id); if(r.error){ setMsg("✗ "+r.error.message); return; } setMsg("✓ Review removed (kept in the history)."); load(); };
+  const saveReview = async(noAct)=>{ const r = D.rows.get(open); if(!r) return; if(!can){ setSaved("✗ Only Super Admins and department heads review key orders."); return; }
+    const dec = noAct ? "OK — no action" : f.dec.trim(); if(!dec){ setSaved("✗ Write the decision, or press OK — no action."); return; }
+    if(!noAct && f.act.trim() && !f.post){ setSaved("✗ Pick the post that owns the action."); return; }
+    setBusy(true); let card = null;
+    if(!noAct && f.act.trim()) card = await korCardMake(f.post, r.cn, r.client, f.act.trim(), f.due||null, "From ★ Key orders review on "+fmtDMY(D.today)+" — decision: "+dec, user.username);
+    const row = { contract_number:r.cn, decision:dec, action:(!noAct && f.act.trim())||null, owner_post:(!noAct && f.act.trim() && f.post)||null, owner_name:(card&&card.who)||null, due_date:(!noAct && f.act.trim() && f.due)||null, task_id:(card&&card.id)?String(card.id):null, reviewed_by:user.username, reviewed_at:new Date().toISOString() };
+    const ins = await sb.from("key_order_review_tbl").insert(row); setBusy(false);
+    if(ins.error){ setSaved("✗ "+(korMissing(ins.error) ? "Run "+KOR_SQL+" first." : ins.error.message)); return; }
+    setSaved("✓ Saved."+(card && card.id ? " Task card made for "+card.who+(card.fallback?" (no one holds "+postLabel(f.post)+" — sent to a Super Admin)":"")+"." : (card && !card.id ? " ✗ The task card was not made"+(card.err?": "+card.err:"")+"." : "")));
+    try{ await logAudit("INSERT","key_order_review_tbl",r.cn,"Key order review: "+dec+(row.action?" · action: "+row.action+" → "+(row.owner_name||""):""),user.username,null,null); }catch(e){}
+    setF({ dec:"", act:"", post:"", due:"" }); load(); };
+  const pdf = ()=>{ try{ const { jsPDF } = window.jspdf; const doc = new jsPDF({ orientation:"landscape", unit:"mm", format:"a4" });
+      doc.setFontSize(14); doc.text("Key orders review — "+({hit:"Delivery hit (within "+win+" days + past)",c32:"3.2 orders",pick:"Picked by Super Admin"})[tab], 12, 14); doc.setFontSize(9); doc.text("Printed "+fmtDMY(D.today)+" by "+(user.username||""), 12, 20);
+      doc.autoTable({ startY:24, head:[["Contract","Client","Value","Delivery","Stage","With","Last review"]], body: shown.map(r=>{ const lv = D.last.get(r.cn); return [r.cn, r.client, r.val!=null?obsMoney(r.ccy,r.val):"", (r.d?fmtDMY(r.d)+" · ":"")+dtxt(r), r.stage, r.with||"", lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision+(lv.action?" · "+lv.action+" → "+(lv.owner_name||""):"") : "not reviewed yet"]; }),
+        theme:"grid", styles:{ fontSize:8, cellPadding:1.5 }, headStyles:{ fillColor:[244,242,234], textColor:[28,31,26] } });
+      pdfShow(doc, "Key_orders_review_"+tab+"_"+D.today+".pdf"); }catch(e){ setMsg("✗ Could not make the PDF: "+(e.message||e)); } };
+  const r0 = open ? D.rows.get(open) : null; const revOf = open ? D.reviews.filter(x=>String(x.contract_number)===open) : [];
+  const hist = (histAll ? D.reviews : D.reviews.filter(x=>shown.some(r=>r.cn===String(x.contract_number)))).slice(0,200);
+  const opts = D.open.filter(o=>!D.picks.has(o.cn) && (!q.trim() || (o.cn+" "+o.client).toLowerCase().includes(q.trim().toLowerCase()))).slice(0,80);
+  return h("div",{"data-testid":"key-orders",style:{padding:"14px 18px",display:"grid",gridTemplateColumns: r0 ? "minmax(0,1fr) 380px" : "minmax(0,1fr)",gap:14}},
+    h("div",null,
+      h("div",{style:{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}, h("span",{style:{fontSize:18,fontWeight:700}},"★ Key orders review"), h("span",{style:{flex:1}}),
+        h("button",{onClick:()=>exportRowsToExcel([{label:"Contract",get:r=>r.cn},{label:"Client",get:r=>r.client},{label:"Value",get:r=>r.val!=null?obsMoney(r.ccy,r.val):""},{label:"Delivery",get:r=>r.d?fmtDMY(r.d):""},{label:"Days",get:r=>r.days==null?"":r.days},{label:"Stage",get:r=>r.stage},{label:"With",get:r=>r.with||""},{label:"Last review",get:r=>{ const lv = D.last.get(r.cn); return lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision : ""; }}], shown, "Key orders", "Key_orders_"+tab+"_"+D.today),style:btnSmall},"Excel"),
+        h("button",{onClick:pdf,style:btnSmall},"PDF"), h("button",{onClick:()=>{ setD(null); load(); },style:btnSmall},"Refresh")),
+      h("div",{style:{fontSize:12,color:colors.muted,margin:"4px 0 10px"}},"The orders that need your eye. Press Review on a row to record the decision; an action becomes a task card on the owner post's board and My Day."+(can?"":" View only — Super Admins and department heads review.")),
+      D.missing ? h("div",{style:{background:"#fdecea",color:"#a3312a",borderRadius:6,padding:"8px 10px",fontSize:12.5,marginBottom:8}},"Key orders review is not switched on yet — ask a Super Admin to run "+KOR_SQL+".") : null,
+      h("div",{style:{display:"flex",gap:4,flexWrap:"wrap",borderBottom:"2px solid "+colors.border,marginBottom:10}},
+        [["hit","Delivery hit"],["c32","3.2 orders"],["pick","Picked by Super Admin"]].map(([k,l])=>h("button",{key:k,"data-testid":"kor-tab-"+k,onClick:()=>{ setTab(k); setOpen(null); },style:{border:"none",background:"none",padding:"9px 14px",marginBottom:-2,borderBottom:"3px solid "+(tab===k?"#0f6e56":"transparent"),fontWeight:600,cursor:"pointer",color:tab===k?colors.text:colors.muted}},
+          l, h("span",{style:{marginLeft:6,background:tab===k?"#0f6e56":"#e6e3d8",color:tab===k?"#fff":colors.muted,borderRadius:9,padding:"1px 7px",fontSize:11.5}}, L[k].length)))),
+      tab==="hit" ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginBottom:10,fontSize:12.5,color:colors.muted}}, "Delivery date passed, or due within",
+        [7,30,60].map(n=>h("button",{key:n,"data-testid":"kor-win-"+n,onClick:()=>setWin(n),style:{...btnSmall,background:win===n?"#1c1f1a":"#fff",color:win===n?"#fff":colors.text}},n+" days"))) : null,
+      tab==="c32" ? h("div",{style:{fontSize:12.5,color:colors.muted,marginBottom:10}},"Every open order with EN 10204 3.2 certificates.") : null,
+      tab==="pick" ? h("div",{style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:8,padding:10,marginBottom:10}},
+        h("div",{style:{fontSize:12.5,marginBottom:6}}, h("b",null,"Add contracts to watch"), " — "+(SA?"tick several, then Add selected. They stay until a Super Admin removes them.":"only a Super Admin adds contracts here.")),
+        SA ? h("div",null,
+          h("input",{value:q,onChange:e=>setQ(e.target.value),placeholder:"Type contract no. or customer…","data-testid":"kor-q",style:{...inputStyle,width:"100%",padding:"7px 9px"}}),
+          h("div",{style:{maxHeight:200,overflow:"auto",border:"1px solid "+colors.border,borderRadius:6,marginTop:6}},
+            opts.length ? opts.map(o=>h("label",{key:o.cn,style:{display:"flex",gap:8,padding:"5px 8px",borderBottom:"1px solid "+colors.border,fontSize:12.5,cursor:"pointer"}},
+              h("input",{type:"checkbox",checked:sel.includes(o.cn),onChange:e=>setSel(s=>e.target.checked?[...s,o.cn]:s.filter(x=>x!==o.cn))}), h("b",null,o.cn), o.client)) : h("div",{style:{padding:8,fontSize:12,color:colors.muted}},"No open contract matches.")),
+          h("div",{style:{display:"flex",gap:8,alignItems:"center",marginTop:8}}, h("button",{"data-testid":"kor-add",disabled:busy||!sel.length,onClick:addPicks,style:btnPrimary}, sel.length?"Add selected ("+sel.length+")":"Add selected"))) : null) : null,
+      msg ? h("div",{style:{fontSize:12.5,margin:"0 0 8px",color:/✗/.test(msg)?colors.danger:"#0f6a4c"}},msg) : null,
+      shown.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+colors.border}},
+        h("thead",null,h("tr",null,["Contract","Delivery","Stage · with","Last review",""].map(th))),
+        h("tbody",null, shown.map(r=>{ const lv = D.last.get(r.cn); return h("tr",{key:r.cn,"data-testid":"kor-row",style:{background:open===r.cn?"#f2faf7":"transparent"}},
+          td(h("div",null, h("b",null,r.cn), r.is32 ? h("span",{style:{...pillS("#eef3fb","#1d4f91"),marginLeft:6}},"3.2") : null, h("div",{style:{fontSize:11.5,color:colors.muted}},r.client), r.val!=null ? h("div",{style:{fontSize:11.5,color:colors.muted}},obsMoney(r.ccy,r.val)+(r.approx?" ≈":"")) : null)),
+          td(h("div",{style:{whiteSpace:"nowrap"}}, h("span",{style:{display:"inline-block",width:10,height:10,borderRadius:5,background:light(r),marginRight:6}}), h("b",null,dtxt(r))), r.d ? h("div",{style:{fontSize:11.5,color:colors.muted}},fmtDMY(r.d)+(r.state && r.state!=="FIRM"?" ("+String(r.state).toLowerCase()+")":"")) : null),
+          td(h("div",null, r.stage, r.with ? h("div",{style:{fontSize:11.5,color:colors.muted}},"with "+r.with) : null)),
+          td(lv ? h("div",null, h("span",{style:pillS("#e6f4ee","#0b5a40")},fmtDMY(lv.reviewed_at)), h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:2}},lv.decision+(lv.action?" · "+lv.action+" → "+(lv.owner_name||""):""))) : h("span",{style:{fontSize:11.5,color:colors.muted}},"not reviewed yet")),
+          td(h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}}, h("button",{"data-testid":"kor-review",onClick:()=>{ setOpen(r.cn); setSaved(""); setF({ dec:"", act:"", post:"", due:"" }); },style:{...btnSmall,background:"#1c1f1a",color:"#fff"}},"Review"),
+            tab==="pick" && SA ? h("button",{onClick:()=>removePick(r.cn),style:{...btnSmall,color:colors.danger}},"Remove") : null))); }))) :
+        h("div",{style:{padding:14,color:colors.muted,background:"#fff",border:"1px solid "+colors.border,borderRadius:8}}, tab==="pick" ? "No contracts picked yet." : tab==="hit" ? "No open order is late or due within "+win+" days." : "No open 3.2 order."),
+      h("div",{style:{display:"flex",alignItems:"center",gap:10,margin:"18px 0 6px"}}, h("span",{style:{fontSize:15,fontWeight:700}},"Review history"),
+        h("label",{style:{fontSize:12}}, h("input",{type:"checkbox",checked:histAll,onChange:e=>setHistAll(e.target.checked)})," all orders (not just this list)")),
+      h("div",{style:{fontSize:12,color:colors.muted,marginBottom:6}},"Every review is kept, even after a Super Admin removes it."),
+      hist.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+colors.border}},
+        h("thead",null,h("tr",null,["Date","Contract","Decision","Action · owner · due","By",""].map(th))),
+        h("tbody",null, hist.map(x=>h("tr",{key:x.id,style:{opacity:x.removed_at?0.55:1}},
+          td(fmtDMY(x.reviewed_at),{whiteSpace:"nowrap"}), td(h("b",null,String(x.contract_number))), td(x.decision),
+          td(x.action ? x.action+" → "+(x.owner_name||postLabel(x.owner_post)||"")+(x.due_date?" · by "+fmtDMY(x.due_date):"") : "—"), td(x.reviewed_by||""),
+          td(x.removed_at ? h("span",{style:{fontSize:11.5,color:colors.muted}},"removed by "+(x.removed_by||"")+" on "+fmtDMY(x.removed_at)) : (SA ? h("button",{"data-testid":"kor-unrev",onClick:()=>delReview(x),style:{...btnSmall,color:colors.danger}},"Remove review") : null)))))) :
+        h("div",{style:{fontSize:12,color:colors.muted}},"No reviews yet.")),
+    r0 ? h("div",{"data-testid":"kor-panel",style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:10,padding:14,alignSelf:"start",position:"sticky",top:10}},
+      h("div",{style:{display:"flex",alignItems:"center"}}, h("span",{style:{fontSize:16,fontWeight:700,flex:1}},"Review "+r0.cn), h("button",{onClick:()=>setOpen(null),style:btnSmall},"Close")),
+      h("div",{style:{fontSize:12,color:colors.muted,margin:"4px 0"}}, r0.client+" · "+dtxt(r0)), h("div",{style:{fontSize:12,color:colors.muted,marginBottom:8}}, r0.stage+(r0.with?" — with "+r0.with:"")),
+      !can ? h("div",{style:{fontSize:12.5,color:"#1d4f91",background:"#eef3fb",borderRadius:6,padding:"7px 9px"}},"View only — Super Admins and department heads record reviews.") : h("div",null,
+        h("div",{style:{fontSize:12,color:colors.muted,marginTop:6}},"Decision ",h("span",{style:{color:colors.danger}},"*")),
+        h("textarea",{"data-testid":"kor-dec",value:f.dec,onChange:e=>{ setF({...f,dec:e.target.value}); setSaved(""); },rows:3,style:{...inputStyle,width:"100%",padding:"7px 9px",fontFamily:"inherit"}}),
+        h("div",{style:{fontSize:12,color:colors.muted,marginTop:8}},"Action — optional, becomes a task card"),
+        h("input",{"data-testid":"kor-act",value:f.act,onChange:e=>{ setF({...f,act:e.target.value}); setSaved(""); },style:{...inputStyle,width:"100%",padding:"7px 9px"}}),
+        f.act.trim() ? h("div",null,
+          h("div",{style:{fontSize:12,color:colors.muted,marginTop:8}},"Owner (post) ",h("span",{style:{color:colors.danger}},"*")),
+          h("select",{"data-testid":"kor-post",value:f.post,onChange:e=>{ setF({...f,post:e.target.value}); setSaved(""); },style:{...inputStyle,width:"100%",padding:"7px 9px"}},
+            h("option",{value:""},"— pick the post —"), D.posts.map(p=>h("option",{key:p.post_key,value:p.post_key}, p.label+((postHolders(p.post_key)||[]).length?" — "+postHolders(p.post_key).join(", "):" — nobody holds it")))),
+          h("div",{style:{fontSize:12,color:colors.muted,marginTop:8}},"Due date"),
+          h("input",{type:"date",value:f.due,onChange:e=>{ setF({...f,due:e.target.value}); setSaved(""); },style:{...inputStyle,width:"100%",padding:"7px 9px"}})) : null,
+        h("div",{style:{display:"flex",gap:8,flexWrap:"wrap",marginTop:12}},
+          h("button",{"data-testid":"kor-save",disabled:busy||!!/^✓/.test(saved),onClick:()=>saveReview(false),style:btnPrimary},busy?"Saving…":/^✓/.test(saved)?"✓ Saved":"Save review"),
+          h("button",{disabled:busy||!!/^✓/.test(saved),onClick:()=>saveReview(true),style:btnSecondary},"OK — no action")),
+        saved ? h("div",{style:{fontSize:12.5,marginTop:8,color:/✗/.test(saved)?colors.danger:"#0f6a4c"}},saved) : null),
+      revOf.length ? h("div",{style:{marginTop:14}}, h("div",{style:{fontSize:12,fontWeight:700,marginBottom:4}},"Earlier reviews of "+r0.cn),
+        revOf.slice(0,8).map(x=>h("div",{key:x.id,style:{fontSize:12,color:colors.muted,padding:"3px 0",opacity:x.removed_at?0.55:1}}, fmtDMY(x.reviewed_at)+" · "+x.decision+(x.action?" · "+x.action+" → "+(x.owner_name||""):"")+(x.removed_at?" (removed)":"")))) : null) : null);
+}
+
 // ===== 2026-12-08T04:00:00Z: screenshots pasted straight into Report an issue (Ctrl+V / pick a file).
 // Kept in issue_shot_tbl (one row per issue, up to 3 pictures as small JPEGs) — apart from issue_tbl so the
 // Issues list never loads pictures. Deleted as soon as the issue is closed (Fixed etc.): no picture history kept.
@@ -64590,7 +64747,7 @@ function App() {
     tab==="my_orders_flow"?h(MyOrdersFlow,{user:uTab}):   // 2026-11-18T03:00:00Z
     tab==="order_flow"?h(OrderFlowScreen,{user:uTab,dept:""}):
     tab==="os_gateways"?h(OrderStatusBoard,{key:"osgw",user:uTab,sessionCompany,startView:"gw"}):   // 2026-11-21T09:00:00Z
-    tab==="stage_audit"?h(StageAuditScreen,{user:uTab}): tab==="os_by_stage"?h(OrdersByStageScreen,{user:uTab}): CHASE_TAB_KIND[tab]?h(ChaseLettersListScreen,{key:tab,user:uTab,kind:CHASE_TAB_KIND[tab],onGoToTab:setTab}):   // 2026-11-23T12:00:00Z
+    tab==="stage_audit"?h(StageAuditScreen,{user:uTab}): tab==="os_by_stage"?h(OrdersByStageScreen,{user:uTab}): tab==="key_orders"?h(KeyOrdersScreen,{user:uTab}): CHASE_TAB_KIND[tab]?h(ChaseLettersListScreen,{key:tab,user:uTab,kind:CHASE_TAB_KIND[tab],onGoToTab:setTab}):   // 2026-11-23T12:00:00Z
     tab==="os_gateways_acc"?h(OrderStatusBoard,{key:"osgwacc",user:uTab,sessionCompany,startView:"gw",startGw:12}):
     tab==="os_gateways_pur"?h(OrderStatusBoard,{key:"osgwpur",user:uTab,sessionCompany,startView:"gw",startGw:6}):
     tab==="os_gateways_pm"?h(OrderStatusBoard,{key:"osgwpm",user:uTab,sessionCompany,startView:"gw",startGw:7}):
