@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-09T12:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-09T13:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -2440,18 +2440,32 @@ function setCuttingPlanIncludeCostPref(val){
 // The order is the table's key (id; estimate_lines has no id). If the key can't be used, the first
 // page says so and the read carries on without it, as before.
 const PAGE_KEYS = { estimate_lines:["reference_number","item_sl_no","sl_no"] };
+// 2026-12-09T13:00:00Z: whole-table reads are shared for 90 s like fetchPaged (RC) — material rates, models, employees were
+// re-read on every screen open by every user (DB stalls 9 Dec). A write to the table clears its copy (see the fetch wrapper).
 async function fetchAll(table, cols) {
-  let all=[], from=0, tie=true; const keys = PAGE_KEYS[table] || ["id"];
-  while(true) {
-    let q = sb.from(table).select(cols); if(tie) keys.forEach(k=>{ q = q.order(k,{ascending:true}); });
-    const { data, error } = await q.range(from, from+999);
-    if(error && tie && from===0){ tie = false; continue; }
-    if(error){ console.error("Paged read of "+table+" stopped", error); break; }
-    all = all.concat(data||[]);
-    if(!data || data.length < 1000) break;
-    from += 1000;
-  }
-  return all;
+  const key = table+"|fa|"+(cols||"*"), keep = !RC_LIVE.test(String(table||""));
+  const copy = (rows)=> rows.map(r=>(r && typeof r==="object") ? { ...r } : r);
+  if(keep){ const c = RC.get(key); if(c && Date.now()-c.at < RC_TTL) return copy(c.rows); const inf = RC_INF.get(key); if(inf){ const r = await inf; return copy(r.rows); } }
+  const started = Date.now();
+  const run = (async()=>{
+    let all=[], from=0, tie=true, ok=true; const keys = PAGE_KEYS[table] || ["id"];
+    while(true) {
+      let q = sb.from(table).select(cols); if(tie) keys.forEach(k=>{ q = q.order(k,{ascending:true}); });
+      const { data, error } = await q.range(from, from+999);
+      if(error && tie && from===0){ tie = false; continue; }
+      if(error){ console.error("Paged read of "+table+" stopped", error); ok = false; break; }
+      all = all.concat(data||[]);
+      if(!data || data.length < 1000) break;
+      from += 1000;
+    }
+    return { rows:all, ok }; })();
+  if(!keep) return (await run).rows;
+  RC_INF.set(key, run);
+  try{ const r = await run; const b = Math.max(RC_BUST.get(table)||0, RC_BUST.get("*")||0);
+    if(r.ok && b < started-5000) RC.set(key, { at:Date.now(), rows:r.rows });
+    if(RC.size > 400){ Array.from(RC.keys()).slice(0, 100).forEach(k=>RC.delete(k)); }
+    return copy(r.rows); }
+  finally{ RC_INF.delete(key); }
 }
 
 /* ---- CRM: zone lookup + territory-based owner auto-assignment ----
@@ -21888,7 +21902,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     const m = ref.model || (data&&data[0]&&data[0].model) || "";
     setHeaderModel(m);
     setAddModel(m);
-    if(m) fetchAll("bom","*").then(rows=>setBomForModel(rows.filter(r=>r.model===m)));
+    if(m) fetchPaged(()=>sb.from("bom").select("*").eq("model",m)).then(rows=>setBomForModel((rows||[]).filter(r=>r.model===m))).catch(()=>{});   // 2026-12-09T13:00:00Z: only this model's rows — it read the whole master BOM on every Sl No (DB stalls 9 Dec)
   };
 
   const fixHeaderModel = async()=>{
@@ -39611,6 +39625,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"9 Dec 2026", summary:"Built on 2026-12-09T13:00:00Z, on top of 2026-12-09T12:00:00Z. No SQL. DATABASE STALLS (9 Dec: \"Database not answering\" for many users at 09:52–10:25, 12:00–12:31 and 14:16–14:18; the database's own statistics showed the cause): opening a Sl No on a quote or OA read the WHOLE master BOM (every model, 1,000 rows at a time) to keep one model's rows — the biggest load on the database, and the quote screen's \"runaway load\" alarm. It now reads only that model's rows. Whole-table reads (material rates, models, employees, units and the like) are now shared for 90 seconds like other shared reads, so many people opening quotes cause one read, not one each; a save to that table clears its copy." },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T12:00:00Z, on top of 2026-12-09T11:30:00Z. No SQL. SHAPE ON THE BOM (OA 260087, Veenai: shape missing): on Items/BOM the Shape is now a box of the master's shapes, A–Z (red asterisk); the Spec list follows the shape, and a spec mastered under one shape fills the shape by itself. Changing the shape keeps Spec / Grade only when the new shape has them. A line with a spec but no shape can't be saved — the message says what to do (a charge or note line is told to be deleted). GUESSED SHAPE: a line with a spec but no shape shows the closest shape in amber (spec in the master → that shape; spec under two shapes → the one with the grade too; else the words of the spec; else the grade) with 🔍 guessed, Technical Head to certify. Only the Technical Head post (or a Super Admin) sees ✓ Certify / Certify all guessed; certifying writes the shape and takes the rate from the rate master (a quote past Draft keeps its price). Nothing is saved before it is certified. A banner on top counts the lines; until they have shapes the Production BOM can't be approved and the Purchase BOM can't go (the existing checks). Master BOM: Done editing on an OA still asks whether to update the model's master BOM with the changed shapes." },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T11:30:00Z, on top of 2026-12-09T11:00:00Z. No SQL. FIX (incident 9 Dec 12:11, Veenai, Setup › Grades): the Search box text-searched the new Density column (a number), so every search failed (56 times) and found nothing — Density is now left out of the search." },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T11:00:00Z, on top of 2026-12-09T10:00:00Z. SQL: structure_load_indexes_2026-12-09.sql (both companies, structural, no data changed). UPLOAD the media folder beside Index.html first (13 tour voice files + 12 training pictures, taken out of the page: Index.html 16.6 → 14.0 MB). LOAD, APP-WIDE: SHARED READS — a whole-list read is kept 90 s and shared by every screen in the browser (two screens asking at once share one read); any save in this browser drops that table's kept lists at once and any Refresh / Reload button drops them all; live lists (task cards, bells, approvals, incidents, audit, HR requests, attendance) are never kept. WORKED OUT ONCE — Planning, Orders by stage and Pending orders by value work their data out once per session and show “📌 Worked out at hh:mm · not live · Refresh” (amber after 2 hours); your own changes on Planning still redo it; the Production plan stays fresh. HOUSEKEEPING — a daily sweep keeps the audit log to 7 days (tool markers, backup history, OA address history, quote makers and 30-day deletions kept). INDEXES on the columns the app searches by most (SQL above)." },
