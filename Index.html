@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-09T11:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-09T12:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -1572,7 +1572,7 @@ const MASTER_TABLES = [
   { key: "materials_shape", label: "Material shapes", columns: ["shape","family","stock_unit","cut_by_size","grade_needed"], addLabel:"New shape", freeText:["shape","stock_unit"], constOptions:{family:["Flat","Long","Counted","Own unit","Not a stock item"]}, boolCols:["cut_by_size","grade_needed"], nullableCols:["family","stock_unit"], editAllEnabled:true },   // 351: family · stock unit · cut by size (L × B, offcuts)
   { key: "approval_tbl", label: "Approvals", columns: ["name","active"], addLabel:"New approval", freeText:["name"], boolCols:["active"], editAllEnabled:true },   // 351: ADNOC, EIL… ticked on vendors, needed by end users
   { key: "material_spec", label: "Material specs", columns: ["material_spec","material_shape"], addLabel:"New material spec", cascade:[{col:"material_shape",from:"materials_shape",field:"shape"}], freeText:["material_spec"], exportEnabled:true },
-  { key: "grade_tbl", label: "Grades", columns: ["material_grade","material_shape","density"], addLabel:"New grade", cascade:[{col:"material_shape",from:"materials_shape",field:"shape"}], freeText:["material_grade","density"], nullableCols:["density"], groupBy:["material_shape"], editAllEnabled:true, exportEnabled:true },   // 2026-12-09T09:00:00Z: density (g/cm³) — the one source for every weight; blank for rubber, PTFE, plastics
+  { key: "grade_tbl", label: "Grades", columns: ["material_grade","material_shape","density"], addLabel:"New grade", cascade:[{col:"material_shape",from:"materials_shape",field:"shape"}], freeText:["material_grade","density"], nullableCols:["density"], noSearch:["density"], groupBy:["material_shape"], editAllEnabled:true, exportEnabled:true },   // 2026-12-09T09:00:00Z: density (g/cm³) — the one source for every weight; blank for rubber, PTFE, plastics
   // 256 — Davit arm masters (seeded by Davit_Arm_Masters_2026-10-25.sql; validated by engineering)
   { key: "davit_cover_weight_tbl", label: "Davit: Cover Weights", columns: ["standard","rating","nb","od_mm","thickness_mm","weight_kg","validated","source"], addLabel:"New cover", freeText:["standard","rating","nb","od_mm","thickness_mm","weight_kg","validated","source"], exportEnabled:true },
   { key: "davit_master_tbl", label: "Davit: Designs", columns: ["davit_code","lift_type","standard","rating","nb","lifted_weight_kg","reach_mm","mast_height_mm","arm_pipe","arm_schedule","bending_stress_mpa","tip_deflection_mm","bracket_force_kn","lifting_screw","validated","warnings"], addLabel:"New davit (use the Design Generator)", freeText:["davit_code","lift_type","standard","rating","nb","lifted_weight_kg","reach_mm","mast_height_mm","arm_pipe","arm_schedule","bending_stress_mpa","tip_deflection_mm","bracket_force_kn","lifting_screw","validated","warnings"], exportEnabled:true },
@@ -8292,7 +8292,7 @@ async function masterSearchOr(tableKey, tableDef, word){
   const bools = new Set(tableDef.boolCols||[]);
   let cols = _masterTextColsCache[tableKey];
   if(!cols){
-    cols = (tableDef.columns||[]).filter(c=>!NUMERIC_COLS.has(c) && !bools.has(c) && !MASTER_NONTEXT_HINT.test(c));
+    cols = (tableDef.columns||[]).filter(c=>!NUMERIC_COLS.has(c) && !bools.has(c) && !MASTER_NONTEXT_HINT.test(c) && !(tableDef.noSearch||[]).includes(c));   // 2026-12-09T11:30:00Z: noSearch — number columns the 25-row peek can miss (e.g. Grades › density)
     try{   // one small look at real rows: drop any column that holds numbers or true/false
       const { data } = await sb.from(tableKey).select(cols.join(",")||"*").limit(25);
       (data||[]).forEach(r=>{ cols = cols.filter(c=>r[c]==null || typeof r[c]==="string"); });
@@ -21430,7 +21430,49 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
 
   const setLineSpec=(line,newSpec)=>{
     const key=line.reference_number+"-"+line.sl_no;
-    setLineEdits(e=>({...e,[key]:{...e[key],material_spec:newSpec,grade:"",rate:0}}));
+    const sh0=String(getLineVal(line,"material_shape")||"").trim();   // 2026-12-09T12:00:00Z: no shape yet + a spec mastered under one shape → that shape
+    const one=!sh0&&ssgM&&newSpec?(ssgM.spec.get(ssgM.lc(newSpec))||[]):[];
+    setLineEdits(e=>({...e,[key]:{...e[key],material_spec:newSpec,grade:"",rate:0,...(one.length===1?{material_shape:one[0]}:{})}}));
+  };
+  // 2026-12-09T12:00:00Z: the Shape box — A–Z from the master; Spec / Grade stay only when the new shape has them
+  const setLineShape=(line,newShape)=>{
+    const key=line.reference_number+"-"+line.sl_no;
+    const spec=getLineVal(line,"material_spec")||"", grade=getLineVal(line,"grade")||"";
+    const keep=!!(newShape&&spec&&ssgM&&(ssgM.specsOf.get(ssgM.lc(newShape))||[]).some(x=>ssgM.lc(x)===ssgM.lc(spec)));
+    if(!keep){ setLineEdits(e=>({...e,[key]:{...e[key],material_shape:newShape,material_spec:"",grade:"",rate:0}})); return; }
+    const hit=grade?castLineRate(rateBySpecGrade,{...line,material_shape:newShape,uom:getLineVal(line,"uom")},spec,grade):null;
+    setLineEdits(e=>({...e,[key]:{...e[key],material_shape:newShape,...(hit?{rate:hit.rate}:{})}}));
+  };
+  const shRateOk=()=>mode==="contract"||!openRef||isDraftRow(openRef);   // a sent quote's price stays as it is
+  // the Technical Head post certifies guessed shapes: the shape is written, and the rate comes from the rate master
+  const [shBusy,setShBusy]=useState(false);
+  const shCertify=async(list)=>{
+    if(!list.length) return;
+    const dirtyOne=list.find(x=>lineEdits[x.l.reference_number+"-"+x.l.sl_no]&&Object.keys(lineEdits[x.l.reference_number+"-"+x.l.sl_no]).length);
+    if(dirtyOne){ alert("Line "+dirtyOne.l.sl_no+" has changes not saved yet. Press Save on that line first, then Certify."); return; }
+    setShBusy(true); const me=user?.employee_name||user?.username||""; let ok=0; const errs=[], notes=[];
+    try{
+      for(const x of list){ const l=x.l, g=x.g;
+        const patch={ material_shape:g.shape };
+        const hit=l.material_spec&&l.grade?castLineRate(rateBySpecGrade,{...l,material_shape:g.shape},l.material_spec,l.grade):null;
+        if(hit&&l.is_direct_price!==true&&shRateOk()){ const qty=Number(l.qty_required)||0, sf=Number(l.sf)||3.1; const cost=computeCost(qty,1,Number(hit.rate)||0); patch.rate=Number(hit.rate)||0; patch.cost=cost; patch.sales_price=computeSalesPrice(cost,sf); }
+        const { error }=await sb.from("estimate_lines").update(patch).eq("reference_number",l.reference_number).eq("item_sl_no",l.item_sl_no).eq("sl_no",l.sl_no);
+        if(error){ errs.push("line "+l.sl_no+": "+error.message); continue; }
+        ok++; notes.push("line "+l.sl_no+" ("+(l.component||"")+"): shape "+g.shape+(patch.rate!==undefined?", rate "+(l.rate??"—")+" → "+patch.rate:"")+" — "+g.how);
+        if(String(l.reference_number).includes("-Rev-")){ try{ await logRevisionChange(l.reference_number,"bom",l.sl_no+"|material_shape",l.material_shape,g.shape,l.item_sl_no); }catch(e){} }
+        setOpenLines(ls=>ls.map(y=>y.reference_number===l.reference_number&&y.sl_no===l.sl_no?{...y,...patch}:y));
+      }
+      if(ok){ try{ await logAudit("UPDATE","estimate_lines",(list[0].l.reference_number||"")+"-"+(list[0].l.item_sl_no||""),"Guessed shape certified by "+me+" (Technical Head): "+notes.join("; "),user?.username||""); }catch(e){} appToast("✓ "+ok+" guessed shape"+(ok===1?"":"s")+" certified");
+        // on an OA: offer the certified shapes to the model's master BOM (Yes updates it, Not now leaves it)
+        try{ const mdl=(openRef&&openRef.model)||headerModel||"";
+          if(mode==="contract"&&openRef&&mdl){ const { data: master }=await sb.from("bom").select("*").eq("model",mdl); const mBy=new Map((master||[]).map(x=>[bomKey(x),x]));
+            const chg=[]; list.forEach(x=>{ const l2={...x.l,material_shape:x.g.shape}; if(!bomIsPlain(l2)) return; const m=mBy.get(bomKey(l2)); if(!m) return; const d=bomFieldDiffs(l2,m).filter(z=>z.f==="material_shape"); if(d.length) chg.push({ line:l2, diffs:d }); });
+            if(chg.length){ const m0=(master||[])[0]||{};
+              setBomDlg({ kind:"so", model:mdl, add:[], chg, del:[], item:m0.item||openRef.item||"", size:m0.size||openRef.size||"",
+                sub:"Model "+mdl+" · the shapes you certified on Order Acceptance "+soCt()+" / Sl No "+openRef.item_sl_no+" differ from its master BOM in "+chg.length+" place(s). Update the master too? Not now leaves the master as it is.",
+                srcNote:"from Order Acceptance "+soCt()+" / Sl No "+openRef.item_sl_no+" · "+me+" · "+fmtDMY(toISODate(new Date()))+" · guessed shape certified" }); } } }catch(e){} }
+      if(errs.length) alert("Not certified:\n"+errs.join("\n"));
+    }finally{ setShBusy(false); }
   };
 
   const setLineGrade=(line,newGrade)=>{
@@ -21454,6 +21496,12 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     const edits=lineEdits[key];
     if(!edits||Object.keys(edits).length===0) return;
     if(mode==="contract" && !soOpenLine(key)) return;   // 224: an Order Acceptance BOM line is read-only until ✎
+    { const shN=String(edits.material_shape!==undefined?edits.material_shape:(line.material_shape||"")).trim(), spN=String(edits.material_spec!==undefined?edits.material_spec:(line.material_spec||"")).trim();   // 2026-12-09T12:00:00Z
+      if(spN && !shN && line.is_direct_price!==true){
+        alert(SH_CHARGE_RE.test(spN)
+          ? "Not saved: line "+line.sl_no+" (“"+spN+"”) looks like a charge or a note, not a material. Delete this line from the BOM and put it in the price or the notes instead."
+          : "Not saved: line "+line.sl_no+" ("+(line.component||spN)+") has no shape. Pick it in the Shape box (A–Z from the master) — the spec and grade lists follow the shape."+(isTh||user?.role==="super_admin"?" If the amber guessed shape is right, press ✓ Certify on it.":" If an amber guessed shape is shown, "+postPersonText("technical_head")+" can certify it."));
+        return; } }
     if(edits.sub_assembly!==undefined || edits.component!==undefined){   // 2026-10-31T08:00:00Z: never the same Sub-assembly + Component twice
       const nk = bomKey({ sub_assembly: edits.sub_assembly!==undefined ? edits.sub_assembly : line.sub_assembly, component: edits.component!==undefined ? edits.component : line.component });
       const clash = openLines.find(l=>l.sl_no!==line.sl_no && bomIsPlain(l) && bomKey(l)===nk);
@@ -21683,6 +21731,8 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
   const [rateBySpecGrade,setRateBySpecGrade]=useState(new Map());
   const [uoms,setUoms]=useState([]);
   const [allSpecs,setAllSpecs]=useState([]);
+  const [ssgM,setSsgM]=useState(null);   // 2026-12-09T12:00:00Z: shapes A–Z, spec → shapes, grade → shapes (the shape combo and the guessed shape)
+  const loadSsgM=()=>Promise.all([fetchAll("materials_shape","shape,retired"),fetchAll("material_spec","material_spec,material_shape,retired"),fetchAll("grade_tbl","material_grade,material_shape,retired")]).then(([a,b,c])=>setSsgM(shGuessMaps(a,b,c))).catch(()=>{});
   const [headerModel,setHeaderModel]=useState("");
   const [fixingModel,setFixingModel]=useState(false);
   const [quoteStatuses,setQuoteStatuses]=useState([]);
@@ -21728,6 +21778,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     fetchAll("uom_tbl","uom").then(rows=>setUoms(rows.map(r=>r.uom).filter(Boolean)));
     fetchAll("item_tbl","item").then(rows=>setDpItemOptions(rows.map(r=>r.item).filter(Boolean)));
     fetchAll("material_spec","material_spec").then(rows=>setAllSpecs(Array.from(new Set(rows.map(r=>r.material_spec).filter(Boolean))).sort()));
+    loadSsgM();
   };
   const loadRatesAndGrades = ()=>{
     Promise.all([fetchAll("material_rates","material_spec,material_grade,rate,uom"), cwLoadCache(true)]).then(([rows])=>{   // 2026-12-06T10:00:00Z: + casting weights
@@ -21747,6 +21798,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     fetchAll("uom_tbl","uom").then(rows=>setUoms(rows.map(r=>r.uom).filter(Boolean)));
     fetchAll("item_tbl","item").then(rows=>setDpItemOptions(rows.map(r=>r.item).filter(Boolean)));
     fetchAll("material_spec","material_spec").then(rows=>setAllSpecs(Array.from(new Set(rows.map(r=>r.material_spec).filter(Boolean))).sort()));
+    loadSsgM();
   },[]);
 
   // bala (2026-11-03T02:00:00Z): every quote, in pages — a plain read stops at the API's row limit, and quotes past it
@@ -26104,13 +26156,25 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
                       else { await notifDone("bomappr:"+d.est.id, user?.username||""); await logAudit("UPDATE","estimates",d.est.reference_number+"-"+d.est.item_sl_no,"BOM approved by the Technical Head (lines not in the master: "+d.add.map(bomKeyText).join("; ")+")",user?.username||"",null,null);
                         appToast("✓ BOM of Sl No "+d.est.item_sl_no+" approved"); await loadBomAppr(d.est); setBomDlg(null); } }
                   }finally{ setBomBusy(false); } } }) : null,
+              (()=>{ const gl=(openLines||[]).filter(l=>l.is_direct_price!==true && !String(l.material_shape||"").trim() && String(l.material_spec||"").trim()).map(l=>({ l, g:shGuess(l.material_spec,l.grade,ssgM) }));   // 2026-12-09T12:00:00Z
+                if(!gl.length) return null;
+                const guessed=gl.filter(x=>x.g), charge=gl.filter(x=>!x.g&&SH_CHARGE_RE.test(String(x.l.material_spec))), none=gl.filter(x=>!x.g&&!SH_CHARGE_RE.test(String(x.l.material_spec)));
+                const can=isTh||user?.role==="super_admin"; const sl=(a)=>a.map(x=>x.l.sl_no).join(", ");
+                return h("div",{"data-testid":"sh-guess-banner",style:{background:"#fff7e0",border:"1px solid #ecc977",color:"#5a3a00",borderRadius:7,padding:"7px 11px",margin:"4px 0 6px",fontSize:12,display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}},
+                  h("span",{style:{flex:1,minWidth:280}}, h("b",null,"🔍 "+gl.length+" line"+(gl.length===1?" has":"s have")+" no shape. "),
+                    guessed.length ? guessed.length+" with a guessed shape in amber (line"+(guessed.length===1?" ":"s ")+sl(guessed)+") — "+(can?"check each one and press ✓ Certify, or Certify all. The rate comes from the rate master. ":"they must be certified by "+postPersonText("technical_head")+". ") : "",
+                    charge.length ? charge.length+" look like charges or notes, not materials (line"+(charge.length===1?" ":"s ")+sl(charge)+") — delete them from the BOM. " : "",
+                    none.length ? none.length+" need the shape picked in the Shape box (line"+(none.length===1?" ":"s ")+sl(none)+"). " : "",
+                    "Until then the Production BOM can't be approved and the Purchase BOM can't go."),
+                  can && guessed.length>1 ? h("button",{"data-testid":"sh-certify-all",disabled:shBusy,onClick:()=>{ if(confirm("Certify all "+guessed.length+" guessed shapes?\n\n"+guessed.map(x=>"• line "+x.l.sl_no+" "+(x.l.component||"")+" → "+x.g.shape).join("\n")+"\n\nEach line gets the rate from the rate master where it has one.")) shCertify(guessed); },style:{...btnSmall,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c",fontWeight:700}},shBusy?"Certifying…":"✓ Certify all guessed ("+guessed.length+")") : null);
+              })(),
               h("div",{ref:quoteTopScrollRef,onScroll:syncQuoteScrollFromTop,style:{overflowX:"auto",overflowY:"hidden",height:14}},
                 h("div",{style:{height:1,width:quoteMeasuredWidth||quoteColWidths.reduce((a,b)=>a+b,0)}})
               ),
             h("div",{ref:quoteBottomScrollRef,onScroll:syncQuoteScrollFromBottom,style:{overflow:"auto",maxHeight:fullScreenBOM?"calc(calc(100vh / var(--uiz,1)) - 90px)":"calc(65vh / var(--uiz,1))",border:"1px solid "+colors.border,borderRadius:6,marginTop:2}},
               h("table",{style:{fontSize:12,minWidth:1560,borderCollapse:"separate",borderSpacing:0}},
                 h("thead",null,h("tr",{style:{background:"#faf9f4",textAlign:"left"}},
-                  (detailWithCuttingPlan?["Sl","Component","Shape","Material spec","Grade","Cutting Plan","Cut Plan Qty","Cutting UOM","Qty Reqd Per Item","UOM","Qty by Order/Quote","Rate","Sf","Cost","Sales price",""]:["Sl","Component","Shape","Material spec","Grade","Qty Reqd Per Item","UOM","Qty by Order/Quote","Rate","Sf","Cost","Sales price",""]).map((c,ci)=>h("th",{key:c,style:{padding:"7px 9px",fontSize:10.5,letterSpacing:"0.03em",whiteSpace:"nowrap",background:c==="Qty by Order/Quote"?"#e8f5ee":"#faf9f4",color:c==="Qty by Order/Quote"?"#085041":"inherit",position:"sticky",top:0,zIndex:ci<2?3:2,left:ci===0?0:ci===1?30:"auto",borderBottom:"2px solid "+colors.dark}},c))
+                  (detailWithCuttingPlan?["Sl","Component","Shape","Material spec","Grade","Cutting Plan","Cut Plan Qty","Cutting UOM","Qty Reqd Per Item","UOM","Qty by Order/Quote","Rate","Sf","Cost","Sales price",""]:["Sl","Component","Shape","Material spec","Grade","Qty Reqd Per Item","UOM","Qty by Order/Quote","Rate","Sf","Cost","Sales price",""]).map((c,ci)=>h("th",{key:c,style:{padding:"7px 9px",fontSize:10.5,letterSpacing:"0.03em",whiteSpace:"nowrap",background:c==="Qty by Order/Quote"?"#e8f5ee":"#faf9f4",color:c==="Qty by Order/Quote"?"#085041":"inherit",position:"sticky",top:0,zIndex:ci<2?3:2,left:ci===0?0:ci===1?30:"auto",borderBottom:"2px solid "+colors.dark}},c==="Shape"?h("span",null,"Shape",h("span",{style:{color:"#c9372c",marginLeft:2}},"*")):c))
                 )),
                 h("tbody",null,openLines.map(l=>{
                   const key=l.reference_number+"-"+l.sl_no;
@@ -26148,11 +26212,26 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
                       h("div",{style:{fontWeight:600,fontSize:12}},l.component||""),
                       h("div",{style:{fontSize:10,color:colors.mutedLight}},l.sub_assembly||l.model||"")
                     ),
-                    h("td",{style:{padding:"7px 9px",fontSize:11.5,color:colors.muted,whiteSpace:"nowrap"}},l.material_shape||"—",
+                    h("td",{style:{padding:"4px 5px",fontSize:11.5,color:colors.muted,minWidth:160,verticalAlign:"top"}},   // 2026-12-09T12:00:00Z: Shape box A–Z + guessed shape for the Technical Head post
+                      (()=>{ const curShape=String(getLineVal(l,"material_shape")||"").trim();
+                        if(l.is_direct_price===true) return h("span",null,curShape||"—");
+                        const shG=!curShape&&currentSpec?shGuess(currentSpec,currentGrade,ssgM):null;
+                        const can=isTh||user?.role==="super_admin";
+                        const gHit=shG&&l.material_spec&&l.grade?castLineRate(rateBySpecGrade,{...l,material_shape:shG.shape},l.material_spec,l.grade):null;
+                        return h("div",null,
+                          h(LimitToListCombo,{master:{kind:"shape",shape:"",where:"Quote BOM — "+(l.reference_number||"")+" Sl "+(l.sl_no||"")},value:curShape,onChange:v=>setLineShape(l,v),onBlur:()=>saveLineEdit(l),options:(ssgM&&ssgM.shapes)||[],placeholder:shG?"guess: "+shG.shape:"Pick the shape…",
+                            style:{...selStyle(!!(lineEdits[key]&&lineEdits[key].material_shape!==undefined)),minWidth:150,...(!curShape&&currentSpec?{borderColor:shG?"#d9a43a":"#c9372c",background:shG?"#fff7e0":"#fdf1f0"}:{})}}),
+                          shG ? h("div",{"data-testid":"sh-guess",title:"Guessed because "+shG.how+".",style:{marginTop:3,background:"#fff7e0",border:"1px solid #ecc977",borderRadius:5,padding:"3px 6px",color:"#6b4a00",fontSize:10.5,lineHeight:1.35,whiteSpace:"normal"}},
+                              h("div",null,h("b",null,"🔍 "+shG.shape),"  · guessed, Technical Head to certify"),
+                              h("div",{style:{color:"#8a6a20"}}, gHit ? (shRateOk() ? "Rate from the master: "+gHit.rate+(Math.abs((Number(l.rate)||0)-(Number(gHit.rate)||0))>0.005?" (now "+(l.rate??0)+")":"") : "Rate stays — this offer has left Draft") : "No rate in the master for this spec + grade — rate left as it is"),
+                              can ? h("button",{"data-testid":"sh-certify",disabled:shBusy,onClick:()=>shCertify([{l,g:shG}]),style:{...btnSmall,pointerEvents:"auto",marginTop:3,padding:"2px 8px",fontSize:10.5,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c",fontWeight:700}},"✓ Certify")
+                                : h("div",{style:{marginTop:2,color:"#6b4a00"}},"Certified by "+postPersonText("technical_head")))
+                          : (!curShape&&currentSpec) ? h("div",{"data-testid":"sh-none",style:{marginTop:3,fontSize:10.5,color:"#a3312a",whiteSpace:"normal",lineHeight:1.35}}, SH_CHARGE_RE.test(currentSpec) ? "Looks like a charge or a note, not a material — delete this line from the BOM." : "No close shape found — pick it in the box.") : null);
+                      })(),
                       l.apr_badge ? h("div",null,h("span",{"data-testid":"apr-badge",title:"No approved vendor's rate for this material yet — priced at the normal rate; the Purchase Head has been asked",style:{display:"inline-block",fontSize:10,fontWeight:700,borderRadius:8,padding:"1px 6px",background:"#fdecea",color:"#a3312a",marginTop:2}},l.apr_badge)) : null,
                       !l.apr_badge && l.apr_vendor ? h("div",{title:"Approved vendor's rate: "+l.apr_vendor,style:{fontSize:9.5,color:"#0f6b4f",marginTop:2}},"✓ approved rate") : null),
                     h("td",{style:{padding:"4px 5px",minWidth:230}},
-                      h(LimitToListCombo,{master:{kind:"spec",shape:l.material_shape||"",where:"Quote BOM — "+(l.reference_number||"")+" Sl "+(l.sl_no||"")},value:currentSpec,onChange:v=>setLineSpec(l,v),onBlur:()=>saveLineEdit(l),options:allSpecs,placeholder:"Select spec…",style:{...selStyle(!!(lineEdits[key]?.material_spec)),minWidth:225}})
+                      h(LimitToListCombo,{master:{kind:"spec",shape:getLineVal(l,"material_shape")||"",where:"Quote BOM — "+(l.reference_number||"")+" Sl "+(l.sl_no||"")},value:currentSpec,onChange:v=>setLineSpec(l,v),onBlur:()=>saveLineEdit(l),options:(()=>{ const cs=String(getLineVal(l,"material_shape")||"").trim(); const own=cs&&ssgM?ssgM.specsOf.get(ssgM.lc(cs)):null; return own&&own.length?own:allSpecs; })(),placeholder:"Select spec…",style:{...selStyle(!!(lineEdits[key]?.material_spec)),minWidth:225}})
                     ),
                     h("td",{style:{padding:"4px 5px",minWidth:200}},
                       h(LimitToListCombo,{master:{kind:"grade",shape:l.material_shape||"",where:"Quote BOM — "+(l.reference_number||"")+" Sl "+(l.sl_no||"")},value:currentGrade,onChange:v=>setLineGrade(l,v),onBlur:()=>saveLineEdit(l),options:gradeOptions,placeholder:"Select grade…",style:{...selStyle(!!(lineEdits[key]?.grade)),minWidth:195}})
@@ -39532,6 +39611,8 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"9 Dec 2026", summary:"Built on 2026-12-09T12:00:00Z, on top of 2026-12-09T11:30:00Z. No SQL. SHAPE ON THE BOM (OA 260087, Veenai: shape missing): on Items/BOM the Shape is now a box of the master's shapes, A–Z (red asterisk); the Spec list follows the shape, and a spec mastered under one shape fills the shape by itself. Changing the shape keeps Spec / Grade only when the new shape has them. A line with a spec but no shape can't be saved — the message says what to do (a charge or note line is told to be deleted). GUESSED SHAPE: a line with a spec but no shape shows the closest shape in amber (spec in the master → that shape; spec under two shapes → the one with the grade too; else the words of the spec; else the grade) with 🔍 guessed, Technical Head to certify. Only the Technical Head post (or a Super Admin) sees ✓ Certify / Certify all guessed; certifying writes the shape and takes the rate from the rate master (a quote past Draft keeps its price). Nothing is saved before it is certified. A banner on top counts the lines; until they have shapes the Production BOM can't be approved and the Purchase BOM can't go (the existing checks). Master BOM: Done editing on an OA still asks whether to update the model's master BOM with the changed shapes." },
+  { date:"9 Dec 2026", summary:"Built on 2026-12-09T11:30:00Z, on top of 2026-12-09T11:00:00Z. No SQL. FIX (incident 9 Dec 12:11, Veenai, Setup › Grades): the Search box text-searched the new Density column (a number), so every search failed (56 times) and found nothing — Density is now left out of the search." },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T11:00:00Z, on top of 2026-12-09T10:00:00Z. SQL: structure_load_indexes_2026-12-09.sql (both companies, structural, no data changed). UPLOAD the media folder beside Index.html first (13 tour voice files + 12 training pictures, taken out of the page: Index.html 16.6 → 14.0 MB). LOAD, APP-WIDE: SHARED READS — a whole-list read is kept 90 s and shared by every screen in the browser (two screens asking at once share one read); any save in this browser drops that table's kept lists at once and any Refresh / Reload button drops them all; live lists (task cards, bells, approvals, incidents, audit, HR requests, attendance) are never kept. WORKED OUT ONCE — Planning, Orders by stage and Pending orders by value work their data out once per session and show “📌 Worked out at hh:mm · not live · Refresh” (amber after 2 hours); your own changes on Planning still redo it; the Production plan stays fresh. HOUSEKEEPING — a daily sweep keeps the audit log to 7 days (tool markers, backup history, OA address history, quote makers and 30-day deletions kept). INDEXES on the columns the app searches by most (SQL above)." },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T10:00:00Z, on top of 2026-12-09T09:00:00Z. No SQL. LOAD (the app getting slower): PO SCREEN — the rate suggestions on each line (Master, BOM, Last PO) are asked once per item and remembered for 10 minutes; a new round waits till typing pauses and the old round stops (before: every change re-asked 4 questions for every line and the old rounds kept running — up to 4,700 requests a minute on 7 Dec, slowing the database for everyone). PLANNING — the reads run side by side instead of one after another (was ~30 s to open), and the worked-out plan is kept 3 minutes for opening the screen again; Refresh, every change on Planning and the card sync always work it out fresh. (Audit log trimmed to 7 days by SQL the same day.)" },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T09:00:00Z, on top of 2026-12-09T07:00:00Z. No SQL (the grade densities were filled by density_fill_2026-12-09_v2.sql in both companies). ISSUE #34 (Ravi, Stores) — MESH SIZE NOT ASKED AT INWARD: every line bought by area (mesh, perforated sheet, sheet, gasket sheet…) and every plate bought in Kg with a W × L plan now asks for the pieces — W × L in mm, one tag each — whatever the shape's tagging basis (mesh was Per Lot, so the grid never showed). The PO's Dimension Plan fills the grid; Stores corrects it to what came. The app works out Sq ft / Kg (Kg = size × the spec's thickness × the grade's density); more than 2 % apart from the line cannot be saved — re-measure, or put the Qty that actually came and tell the purchase owner. A plate spec with no thickness: Request spec (Technical Head). A grade with no density (rubber, PTFE…): sizes are kept, the weight is not checked. PO MATCH: a GRN line whose Shape / Spec / Grade differ from its PO line cannot be saved (a PO value the master renamed is allowed); the pick lists show the line's own value even when it is not in the master, marked “on the PO / line, not in the master”. ONE DENSITY SOURCE: Stores, castings, the Dimension Plan and the inward grid all read Setup › Raw material › Grades (new Density column); one name rule is the fallback. GASKET: bought in Nos (size in the spec) — no plan; a gasket cut from sheet is bought as the shape “Gasket Sheet” (Sq ft, W × L plan; the Technical Head adds the shape and its units). COIL: the plan is Reel length × Nos (metres); old plans in Kg / coil still read." },
@@ -66359,6 +66440,36 @@ function ssgCmp(x, y){ const a = ssgKey(x), b = ssgKey(y);
     if(typeof p==="number" && typeof q==="number"){ if(p!==q) return p-q; } else { const c = String(p).localeCompare(String(q), undefined, { sensitivity:"base" }); if(c) return c; } }
   return String(x).localeCompare(String(y)); }
 function ssgSort(a){ return Array.from(new Set(a.map(x=>String(x).trim()).filter(Boolean))).sort(ssgCmp); }
+// 2026-12-09T12:00:00Z: a BOM line with a spec but no shape — the closest shape from the masters, for the Technical Head post to certify
+function shGuessMaps(sh, sp, gr){
+  const live = (r)=> !r.retired, lc = (s)=> String(s||"").trim().toLowerCase();
+  const shapes = ssgSort((sh||[]).filter(live).map(r=>r.shape).filter(Boolean)); const shapeSet = new Set(shapes.map(lc));
+  const spec = new Map(), specsOf = new Map(), grade = new Map();
+  (sp||[]).filter(live).forEach(r=>{ if(!r.material_spec || !shapeSet.has(lc(r.material_shape))) return; const k = lc(r.material_spec);
+    const a = spec.get(k)||[]; if(!a.includes(r.material_shape)) a.push(r.material_shape); spec.set(k, a);
+    const s = specsOf.get(lc(r.material_shape))||[]; s.push(r.material_spec); specsOf.set(lc(r.material_shape), s); });
+  (gr||[]).filter(live).forEach(r=>{ if(!r.material_grade || !shapeSet.has(lc(r.material_shape))) return; const k = lc(r.material_grade);
+    const a = grade.get(k)||[]; if(!a.includes(r.material_shape)) a.push(r.material_shape); grade.set(k, a); });
+  specsOf.forEach((v,k)=>specsOf.set(k, ssgSort(v)));
+  return { shapes, spec, specsOf, grade, lc };
+}
+const SH_CHARGE_RE = /charge|\bcost\b|discount|price|courier|labour|labor|machining|maching|mahining|laser|stencil|marking|unit weight|^\s*-+\s*$|^\s*0\s*$/i;
+const SH_WORDS = [[/zinc|epoxy|silicate|polyure|interbond|midcoat|primer|enamel|paint|matrix/i,"paint"],[/thinner/i,"thinner"],[/\boil\b/i,"consumable"],[/name\s*-?\s*plate/i,"name plate"],[/gasket|\bseal\b/i,"gasket"],[/\bbolt|\bnut|\bstud|screw|washer|split pin/i,"fastener"],[/reducer|elbow|\btee\b|coupling|flange|socket weld|nipple/i,"fitting"],[/\brod\b/i,"rod"],[/\brod\b/i,"round bar"]];
+function shGuess(spec, grade, M){
+  if(!M || !String(spec||"").trim() || SH_CHARGE_RE.test(String(spec))) return null;
+  const lc = M.lc, k = lc(spec), gk = lc(grade);
+  const a = M.spec.get(k)||[];
+  if(a.length===1) return { shape:a[0], how:"the spec is in the master under "+a[0] };
+  if(a.length>1){ const gs = (M.grade.get(gk)||[]).map(lc); const both = a.filter(s=>gs.includes(lc(s)));
+    return { shape:both[0]||a[0], how: both.length===1 ? "the spec and the grade are both in the master under "+both[0] : "the spec is in the master under "+a.join(" / ")+" — check which one" }; }
+  for(const [re,w] of SH_WORDS){ if(re.test(String(spec))){ const s = M.shapes.find(x=>lc(x).includes(w)); if(s) return { shape:s, how:"the spec reads like "+s }; } }
+  const txt = " "+k.replace(/[^a-z0-9]+/g," ")+" "; let best = null, bs = 0, bn = 0;
+  M.shapes.forEach(s=>{ const ws = lc(s).split(/[^a-z0-9]+/).filter(w=>w.length>=3); if(!ws.length) return; let n = 0;
+    ws.forEach(w=>{ if(txt.includes(" "+w) || txt.includes(" "+w.replace(/s$/,"")+" ")) n++; }); const sc = n/ws.length; if(n && (sc>bs || (sc===bs && n>bn))){ bs = sc; bn = n; best = s; } });
+  if(best) return { shape:best, how:"the words in the spec match the shape "+best };
+  const gs = M.grade.get(gk)||[]; if(gs.length===1) return { shape:gs[0], how:"the grade is in the master only under "+gs[0] };
+  return null;
+}
 function ShapeSpecGradeFields({ row, onChange, mreq, prov }){   // 2026-11-30T04:00:00Z: mreq = { where, target } → Request master   // 2026-12-06T16:00:00Z: prov = { where } → "+ add new" (provisional) for the fixer posts
   const [shapeOptions,setShapeOptions] = useState([]); const [rl,setRl] = useState(0); const [noGrade,setNoGrade] = useState(new Set());
   const [specOptions,setSpecOptions] = useState([]);
@@ -75628,7 +75739,7 @@ async function pbomProblems(cn){
   for(const l of lines){ const s = pbomV(l.material_shape), p = pbomV(l.material_spec), g = pbomV(l.grade);
     const fam = (C && C.fam && C.fam.get(brK(s))) || ""; const where = "Sl "+(l.item_sl_no||"?")+((l.sub_assembly||l.component)?" · "+[l.sub_assembly,l.component].filter(Boolean).join(" / "):"");
     const why = [];
-    if(!s) why.push("shape missing"); else if(!shapeSet.has(imtLc(s))) why.push("shape “"+s+"” not in the master");
+    if(!s) why.push(p ? "shape missing — the Technical Head certifies the guessed shape on the OA's Items/BOM (or pick it with Fix)" : "shape missing"); else if(!shapeSet.has(imtLc(s))) why.push("shape “"+s+"” not in the master");
     const svc = ["SERV","ATTR"].includes(fam);   // a service / attribute line (e.g. Testing & NDE): the shape is enough
     if(!svc){ if(!p) why.push("spec missing"); else if(s && !specSet.has(imtLc(s)+"|"+imtLc(p))) why.push("spec “"+p+"” not in the master for "+s); }
     if(s && !svc && gnNeed(C, s)){ if(!g) why.push("grade missing"); else if(!gradeSet.has(imtLc(s)+"|"+imtLc(g))) why.push("grade “"+g+"” not in the master for "+s); }
