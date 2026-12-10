@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-10T08:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-10T10:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -3955,13 +3955,40 @@ async function driveClientName(entType, ref){
   n = driveCleanName(n); if(n) DRIVE_CLIENT_CACHE[k] = n; return n;
 }
 function driveDocFolder(category, slNo){ const c = driveCleanName(category||"Document"); return slNo!=null && slNo!=="" ? c+" - Sl "+slNo : c; }
+// 2026-12-10T10:00:00Z drive fix: each customer is linked ONCE to its own folder in Clients (the old folders have their own
+// names, e.g. "Gasos" for the CRM's "Gulf Automation Services & Oilfield Supplies (GASOS)"). The link is kept in one place:
+// grid_settings_tbl, key "drive_clients" → { "<customer, lower case>": { name, id, path, by, at } }.
+let DRIVE_CLIENTS = null, DRIVE_CLIENTS_AT = 0;
+const driveClientKey = (n)=> String(n||"").trim().toLowerCase().replace(/\s+/g," ");
+async function driveClientsLoad(force){
+  if(!force && DRIVE_CLIENTS && Date.now()-DRIVE_CLIENTS_AT < 5*60*1000) return DRIVE_CLIENTS;
+  try{ const { data } = await sb.from("grid_settings_tbl").select("val").eq("key","drive_clients").maybeSingle(); DRIVE_CLIENTS = (data && data.val) || {}; }catch(e){ DRIVE_CLIENTS = DRIVE_CLIENTS || {}; }
+  DRIVE_CLIENTS_AT = Date.now(); return DRIVE_CLIENTS; }
+async function driveClientSave(client, folder, user){
+  const cur = await driveClientsLoad(true);
+  const val = { ...cur, [driveClientKey(client)]:{ name:client, id:folder.id, path:[folder.path, folder.name].filter(Boolean).join("/"), by:(user && user.username)||"", at:new Date().toISOString() } };
+  const { error } = await sb.from("grid_settings_tbl").upsert({ key:"drive_clients", val, updated_by:(user && user.username)||"", updated_at:new Date().toISOString() }, { onConflict:"key" });
+  if(error) return { err:"The folder link wasn't saved: "+error.message+". Call a Super Admin ("+saNamesTxt()+")." };
+  DRIVE_CLIENTS = val; DRIVE_CLIENTS_AT = Date.now();
+  try{ await logAudit("UPDATE","grid_settings_tbl","drive_clients","Drive: "+client+" → folder "+val[driveClientKey(client)].path, (user && user.username)||""); }catch(e){}
+  return { ok:true }; }
+async function driveClientRemove(client, user){
+  const cur = await driveClientsLoad(true); const val = { ...cur }; delete val[driveClientKey(client)];
+  const { error } = await sb.from("grid_settings_tbl").upsert({ key:"drive_clients", val, updated_by:(user && user.username)||"", updated_at:new Date().toISOString() }, { onConflict:"key" });
+  if(error) return { err:error.message }; DRIVE_CLIENTS = val;
+  try{ await logAudit("UPDATE","grid_settings_tbl","drive_clients","Drive: folder link removed for "+client, (user && user.username)||""); }catch(e){}
+  return { ok:true }; }
+// where a document's file goes: <customer's folder> › Contract|Quotation › number › document › Rev<n>-Out|In
+// returns { baseId, rel, display } — or { needPick, client } the first time a customer is used
 async function driveRevPath(ctx){
-  const st = await driveStatus(); const root = (st && st.root_path) || "";
   const client = await driveClientName(ctx.entType, ctx.entityRef);
-  if(!client) return { err:"The customer of "+ctx.entityRef+" isn't known, so the app can't find its folder. Pick the folder yourself in the Drive window." };
+  if(!client) return { err:"The customer of "+ctx.entityRef+" isn't known, so the app can't find its folder. Call a Super Admin ("+saNamesTxt()+")." };
   const kind = ctx.entType==="quote" ? "Quotation" : "Contract";
   const ref = driveCleanName(String(ctx.entityRef||"").replace(/-R\d+$/i,""));
-  return { path:[root, client, kind, ref, driveDocFolder(ctx.category, ctx.slNo), "Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir].filter(Boolean).join("/"), client };
+  const rel = [kind, ref, driveDocFolder(ctx.category, ctx.slNo), "Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir].join("/");
+  const map = (await driveClientsLoad())[driveClientKey(client)];
+  if(!map || !map.id) return { needPick:true, client, rel };
+  return { baseId:map.id, rel, client, display:[map.path, rel].filter(Boolean).join("/") };
 }
 // ---- upload: the server opens an upload session, the browser sends the bytes straight to Microsoft in pieces ----
 async function driveUpload(file, where, onPct){
@@ -4014,14 +4041,20 @@ function DriveMsg({ tone, children }){ const c = tone==="bad" ? ["#fdecea","#a33
 
 // ---------- open a file: preview inside the app (counts towards the limits) ----------
 function DriveViewer({ item, url, onClose }){
-  const [S,setS] = useState({ st:"loading" }); const [code,setCode] = useState("");
+  const [S,setS] = useState({ st:"loading" }); const [code,setCode] = useState(""); const blobRef = useRef(null);
+  useEffect(()=>()=>{ if(blobRef.current){ try{ URL.revokeObjectURL(blobRef.current); }catch(e){} } },[]);
   const go = useCallback(async(withCode)=>{
     setS({ st:"loading" });
     let it = item;
-    if(!it && url){ const r = await driveCall("resolve", { url }); if(!r.ok){ setS({ st:"err", why:r.why }); return; } if(!r.item){ setS({ st:"err", why:"This link is not a file in the company Drive. Open it in a new tab instead." }); return; } it = r.item; }
+    if(!it && url){ const r = await driveCall("resolve", { url }); if(!r.ok){ setS({ st:"err", why:r.why }); return; } if(!r.item){ setS({ st:"err", why:"This file can't be found in the Drive — it may have been moved or renamed. Call a Super Admin ("+saNamesTxt()+") to find it for you." }); return; } it = r.item; }
     const r = await driveCall("open", { id:it.id, code:withCode||"" });
     if(!r.ok){ setS({ st:r.blocked||withCode ? "blocked" : "err", why:r.why, it }); return; }
-    setS({ st:"ok", it:r.item, src:r.downloadUrl });
+    // 2026-12-10T10:00:00Z drive fix: the Drive's address makes the browser download the file, so fetch it and show it from here
+    let src = r.downloadUrl, local = false;
+    try{ const resp = await fetch(r.downloadUrl); if(resp.ok){ const b = await resp.blob(); const t = r.item.mime || (/\.pdf$/i.test(r.item.name||"") ? "application/pdf" : b.type);
+      src = URL.createObjectURL(new Blob([b], { type:t })); local = true; } }catch(e){}
+    if(blobRef.current){ try{ URL.revokeObjectURL(blobRef.current); }catch(e){} } blobRef.current = local ? src : null;
+    setS({ st:"ok", it:r.item, src, local });
   },[item, url]);
   useEffect(()=>{ go(""); },[go]);
   const it = S.it || item || {};
@@ -4038,6 +4071,7 @@ function DriveViewer({ item, url, onClose }){
       S.st==="blocked" ? h("div",null, h(DriveMsg,{ tone:"bad" }, "🔒 ", S.why, h("br"), "The Super Admins have been told. To open this now, ask "+saNamesTxt()+" for a Drive unblock code (it works for 2 hours)."),
         h("div",{ style:{ display:"flex", gap:8, marginTop:8 } }, h("input",{ value:code, onChange:e=>setCode(e.target.value.toUpperCase()), placeholder:"Drive unblock code", style:{ ...inputStyle, width:200 } }),
           h("button",{ onClick:()=>go(code), disabled:!code.trim(), style:btnPrimary },"Open"))) :
+      !S.local ? h(DriveMsg,{ tone:"warn" },"This file can't be shown here on this computer. Use ⬇ Download to open it. If that doesn't work either, call a Super Admin ("+saNamesTxt()+").") :
       isPdf ? h("iframe",{ src:S.src, title:it.name, style:{ flex:1, border:"1px solid "+colors.border, borderRadius:6, width:"100%" } }) :
       isImg ? h("div",{ style:{ flex:1, overflow:"auto", textAlign:"center" } }, h("img",{ src:S.src, alt:it.name, style:{ maxWidth:"100%" } })) :
       h(DriveMsg,null,"This kind of file can't be shown here. Use ⬇ Download to open it on your computer."))); }
@@ -4082,7 +4116,7 @@ function DriveWindow({ user, startPath, mode, saveFile, saveName, onSaved, onPic
     if(!s.ok || !s.connected){ say("bad", driveOffWhy(s)); return; }
     const r = await driveCall("list", { path:"" }); if(r.ok) setTree(t=>({ ...t, __root:r.items.filter(x=>x.folder), [r.folder.id]:r.items.filter(x=>x.folder) }));
     load({ path:startPath||"" }); })(); },[]);   // eslint-disable-line
-  const crumbs = useMemo(()=>{ if(!cur) return []; const p = [cur.folder.path, cur.folder.name].filter(Boolean).join("/"); return p ? p.split("/") : []; },[cur]);
+  const crumbs = useMemo(()=>{ if(!cur || !cur.folder.parentId) return []; const p = [cur.folder.path, cur.folder.name].filter(Boolean).join("/"); return p ? p.split("/") : []; },[cur]);
   const goCrumb = (i)=> load({ path:crumbs.slice(0,i+1).join("/") }, true);
   const goUp = ()=>{ if(!cur || !cur.folder.parentId || !crumbs.length) return; load({ path:crumbs.slice(0,-1).join("/") }, true); };
   const goBack = ()=>{ if(!hist.length) return; const p = hist[hist.length-1]; setHist(hh=>hh.slice(0,-1)); load({ id:p.id }); };
@@ -4178,6 +4212,7 @@ function DriveWindow({ user, startPath, mode, saveFile, saveName, onSaved, onPic
 // ctx = { entType, entityRef, category, slNo, rev, dir, docNumber }
 function DriveSaveField({ ctx, value, onChange, fallback, user }){
   const [st,setSt] = useState(DRIVE.st); const [busy,setBusy] = useState(""); const [err,setErr] = useState(""); const [pick,setPick] = useState(null); const [saved,setSaved] = useState(null);
+  const [cpick,setCpick] = useState(null);   // 2026-12-10T10:00:00Z: first save for a customer — which folder is theirs?
   useEffect(()=>{ let live = true; driveStatus().then(s=>{ if(live) setSt(s); }); return ()=>{ live = false; }; },[]);
   if(!st) return h("div",{ style:{ fontSize:11.5, color:colors.muted } },"Checking the Drive…");
   const isPo = ctx.entType==="purchase_order";
@@ -4187,11 +4222,12 @@ function DriveSaveField({ ctx, value, onChange, fallback, user }){
     setErr(""); if(!file) return;
     if(isPo){ setPick({ file }); return; }
     const p = await driveRevPath(ctx);
-    if(p.err){ setErr(p.err); setPick({ file }); return; }
+    if(p.err){ setErr(p.err); return; }
+    if(p.needPick){ setCpick({ file, client:p.client }); return; }
     const nm = driveCleanName((ctx.docNumber ? ctx.docNumber+" " : "")+"Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir+" "+file.name.replace(/^.*[\\/]/,""));
-    if(!confirm("Save to the Drive:\n\n"+p.path.split("/").join(" › ")+"\n\nas  "+nm+"\n\n(Missing folders are made with the right names.)")) return;
-    setBusy("Saving…");
-    const r = await driveUpload(file, { path:p.path, name:nm, note:(ctx.docNumber||"")+" Rev"+ctx.rev+"-"+ctx.dir }, x=>setBusy("Saving — "+x+"%"));
+    if(!confirm("Save to the Drive:\n\n"+p.display.split("/").join(" › ")+"\n\nas  "+nm+"\n\n(Missing folders are made with the right names.)")) return;
+    setBusy("Making folders and saving…");
+    const r = await driveUpload(file, { folderId:p.baseId, path:p.rel, name:nm, note:(ctx.docNumber||"")+" Rev"+ctx.rev+"-"+ctx.dir }, x=>setBusy("Saving — "+x+"%"));
     setBusy("");
     if(!r.ok){ setErr(r.why); return; }
     setSaved(r.item); onChange(r.item.webUrl);
@@ -4206,8 +4242,46 @@ function DriveSaveField({ ctx, value, onChange, fallback, user }){
           "💾 Save to Drive", h("input",{ type:"file", disabled:!(ready||isPo), style:{ display:"none" }, onChange:e=>{ const f = e.target.files && e.target.files[0]; e.target.value = ""; choose(f); } })),
         busy ? h("span",{ style:{ fontSize:12, color:"#0c447c" } },"⏳ "+busy) : h("span",{ style:{ fontSize:11, color:colors.muted } }, isPo ? "you pick the folder" : ready ? "goes to Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir : "tick Out or In first")),
     err ? h(DriveMsg,{ tone:"bad" }, err) : null,
-    pick ? h(DriveWindow,{ user, mode:"save", saveFile:pick.file, saveName:pick.file.name, onClose:()=>setPick(null), onSaved:it=>{ setPick(null); setSaved(it); onChange(it.webUrl); } }) : null);
+    pick ? h(DriveWindow,{ user, mode:"save", saveFile:pick.file, saveName:pick.file.name, onClose:()=>setPick(null), onSaved:it=>{ setPick(null); setSaved(it); onChange(it.webUrl); } }) : null,
+    cpick ? h(DriveClientPick,{ user, client:cpick.client, onClose:()=>setCpick(null), onPicked:()=>{ const f = cpick.file; setCpick(null); choose(f); } }) : null);
 }
+
+// ---------- first save for a customer: which folder in Clients is theirs? (asked once, then remembered) ----------
+const DRIVE_NOISE = new Set(["pvt","private","ltd","limited","llc","l.l.c","co","company","the","and","of","india","fzc","fze","fzco","wll","w.l.l","inc","corp","corporation","plc","pte","gmbh","sa","sas","services","industries","group"]);
+function driveTokens(n){ return Array.from(new Set(String(n||"").toLowerCase().replace(/[()&,.\-_/]+/g," ").split(/\s+/).filter(w=>w.length>=3 && !DRIVE_NOISE.has(w)))); }
+let DRIVE_ROOTLIST = null, DRIVE_ROOTLIST_AT = 0;
+function DriveClientPick({ user, client, onPicked, onClose }){
+  const [list,setList] = useState(null); const [err,setErr] = useState(""); const [q,setQ] = useState(""); const [sel,setSel] = useState(null); const [busy,setBusy] = useState(""); const [browse,setBrowse] = useState(false);
+  useEffect(()=>{ (async()=>{ const st = await driveStatus();
+    if(DRIVE_ROOTLIST && Date.now()-DRIVE_ROOTLIST_AT < 10*60*1000){ setList(DRIVE_ROOTLIST); return; }
+    const r = await driveCall("list", { path:st.root_path||"" }); if(!r.ok){ setErr(r.why); return; }
+    DRIVE_ROOTLIST = { folder:r.folder, items:r.items.filter(i=>i.folder) }; DRIVE_ROOTLIST_AT = Date.now(); setList(DRIVE_ROOTLIST); })(); },[]);
+  const toks = driveTokens(client);
+  const scored = !list ? [] : list.items.map(f=>{ const nm = f.name.toLowerCase(); return { f, n:toks.filter(t=>nm.includes(t)).length }; });
+  const ql = q.trim().toLowerCase();
+  const shown = ql ? scored.filter(x=>x.f.name.toLowerCase().includes(ql)).slice(0,40) : scored.filter(x=>x.n>0).sort((a,b)=>b.n-a.n || a.f.name.localeCompare(b.f.name)).slice(0,15);
+  const use = async(folder)=>{ setBusy("Linking…"); const r = await driveClientSave(client, folder, user); setBusy(""); if(r.err){ setErr(r.err); return; } onPicked(folder); };
+  const makeNew = async()=>{ if(!list) return; if(!confirm("Make a new folder “"+client+"” in "+([list.folder.path, list.folder.name].filter(Boolean).join(" › "))+"?\n\nDo this only if the customer has no folder yet.")) return;
+    setBusy("Making the folder…"); const r = await driveCall("mkdir", { parentId:list.folder.id, name:client }); setBusy("");
+    if(!r.ok){ setErr(r.why); return; } DRIVE_ROOTLIST = null; use(r.item); };
+  return h("div",{ style:driveModalBg, onClick:onClose }, h("div",{ style:driveBox(620), onClick:e=>e.stopPropagation() },
+    h("div",{ style:{ fontSize:15, fontWeight:700 } },"📁 Which folder is "+client+"'s?"),
+    h("div",{ style:{ fontSize:12.5, color:colors.muted, margin:"4px 0 8px", lineHeight:1.5 } },"This is the first file saved for this customer. Pick their folder in Clients — the app remembers it, so nobody is asked again. The folders below have similar names."),
+    err ? h(DriveMsg,{ tone:"bad" }, err) : null,
+    !list && !err ? h("div",{ style:{ color:colors.muted, fontSize:12.5 } },"Reading the customer folders…") : null,
+    list ? h("input",{ value:q, onChange:e=>setQ(e.target.value), placeholder:"🔍 Not in the list? Type part of the folder name", style:{ ...inputStyle, width:"100%", marginBottom:6 } }) : null,
+    list ? h("div",{ style:{ maxHeight:"40vh", overflow:"auto", border:"1px solid "+colors.border, borderRadius:6 } },
+      shown.length===0 ? h("div",{ style:{ padding:12, fontSize:12.5, color:colors.muted } }, ql ? "No folder matches “"+q+"”." : "No folder with a similar name. Type part of the name above, or make a new folder.") :
+      shown.map(({ f })=>h("label",{ key:f.id, style:{ display:"flex", gap:8, alignItems:"center", padding:"6px 9px", borderBottom:"1px solid #f0efe8", cursor:"pointer", background:sel&&sel.id===f.id?"#eef7f0":"#fff", fontSize:12.5 } },
+        h("input",{ type:"radio", checked:!!(sel && sel.id===f.id), onChange:()=>setSel(f) }), "📁 "+f.name, h("span",{ style:{ marginLeft:"auto", fontSize:11, color:colors.mutedLight } }, f.items!=null ? f.items+" items" : "")))) : null,
+    busy ? h("div",{ style:{ fontSize:12, color:"#0c447c", marginTop:6 } },"⏳ "+busy) : null,
+    h("div",{ style:{ display:"flex", gap:8, marginTop:10, flexWrap:"wrap" } },
+      h("button",{ onClick:makeNew, disabled:!list || !!busy, style:btnSmall },"+ New folder “"+client+"”"),
+      h("button",{ onClick:()=>setBrowse(true), disabled:!list || !!busy, style:btnSmall },"Browse…"),
+      h("span",{ style:{ flex:1 } }),
+      h("button",{ onClick:onClose, style:btnSecondary },"Cancel"),
+      h("button",{ onClick:()=>sel && use(sel), disabled:!sel || !!busy, style:{ ...btnPrimary, opacity:(!sel||busy)?0.5:1 } },"Use this folder")),
+    browse ? h(DriveWindow,{ user, mode:"folder", startPath:list ? [list.folder.path, list.folder.name].filter(Boolean).join("/") : "", onClose:()=>setBrowse(false), onPicked:fo=>{ setBrowse(false); use(fo); } }) : null)); }
 
 // ---------- 🛠 Fix an entry: Replace file · Add to this Rev · Move to correct place · Undo last entry ----------
 // The person who saved it fixes it alone until someone acts on it (a later entry, or someone else edited it).
@@ -4240,12 +4314,13 @@ function DriveFixDialog({ d, row, entType, entityRef, user, onDone, onClose }){
       if(act==="replace" || act==="add"){
         const files = await pickFiles(act==="add"); if(!files.length) return;
         const p = await driveRevPath(ctxOf(d, row.rev_number, row.direction)); if(p.err){ setMsg({ tone:"bad", text:p.err }); return; }
+        if(p.needPick){ setMsg({ tone:"warn", text:"This customer's Drive folder isn't linked yet. Use 💾 Save to Drive on any entry first — the app asks for the folder once — then come back to fix this." }); return; }
         const old = act==="replace" ? await findItem() : null;
         let last = null;
-        for(const f of files){ setBusy("Saving "+f.name+"…"); const nm = driveCleanName(d.doc_number+" Rev"+row.rev_number+"-"+row.direction+" "+f.name); const r = await driveUpload(f, { path:p.path, name:nm, note:"fix: "+act }, x=>setBusy("Saving "+f.name+" — "+x+"%")); if(!r.ok){ setBusy(""); setMsg({ tone:"bad", text:r.why }); return; } last = r.item; }
+        for(const f of files){ setBusy("Saving "+f.name+"…"); const nm = driveCleanName(d.doc_number+" Rev"+row.rev_number+"-"+row.direction+" "+f.name); const r = await driveUpload(f, { folderId:p.baseId, path:p.rel, name:nm, note:"fix: "+act }, x=>setBusy("Saving "+f.name+" — "+x+"%")); if(!r.ok){ setBusy(""); setMsg({ tone:"bad", text:r.why }); return; } last = r.item; }
         if(old){ setBusy("Marking the old file superseded…"); await driveCall("supersede", { id:old.id, fixCode:ok.code||"", reason:why.trim() }); }
         let link = last.webUrl;
-        if(act==="add"){ const fl = await driveCall("get", { path:p.path }); if(fl.ok && fl.item) link = fl.item.webUrl; }
+        if(act==="add"){ const fl = await driveCall("get", { id:p.baseId, path:p.rel }); if(fl.ok && fl.item) link = fl.item.webUrl; }
         await logRow({ link }, [act==="replace" ? "file replaced"+(old?" ("+old.name+" marked superseded)":"") : files.length+" file(s) added to this Rev"]);
       } else if(act==="undo"){
         if(!latest){ setMsg({ tone:"bad", text:"Only the last entry of a document can be undone. Undo the later entries first." }); return; }
@@ -4258,7 +4333,8 @@ function DriveFixDialog({ d, row, entType, entityRef, user, onDone, onClose }){
         if(exp.dir!==row.direction){ setMsg({ tone:"bad", text:"In "+tgt.doc_number+" the next entry must be Rev"+exp.rev+"-"+exp.dir+", but this one is "+row.direction+". Fix that document first, or save the file there as new." }); return; }
         const tEnt = mv.ent; const it = await findItem(); let link = row.link;
         if(it){ const p = await driveRevPath({ entType:tEnt, entityRef:mv.ref.trim(), category:tgt.category, slNo:tgt.item_sl_no, rev:exp.rev, dir:exp.dir });
-          if(!p.err){ setBusy("Moving the file in the Drive…"); const r = await driveCall("move", { id:it.id, toPath:p.path, fixCode:ok.code||"", reason:why.trim() }); if(!r.ok){ setBusy(""); setMsg({ tone:"bad", text:r.why }); return; } link = r.item.webUrl; } }
+          if(p.needPick){ setBusy(""); setMsg({ tone:"warn", text:"The Drive folder of "+p.client+" isn't linked yet. Save one file for that customer first (💾 Save to Drive asks for the folder once), then move this." }); return; }
+          if(!p.err){ setBusy("Moving the file in the Drive…"); const r = await driveCall("move", { id:it.id, toId:p.baseId, toPath:p.rel, fixCode:ok.code||"", reason:why.trim() }); if(!r.ok){ setBusy(""); setMsg({ tone:"bad", text:r.why }); return; } link = r.item.webUrl; } }
         setBusy("Writing it on "+tgt.doc_number+"…");
         const { error } = await sb.from("universal_document_history_tbl").insert({ document_id:tgt.id, doc_number:tgt.doc_number, rev_number:exp.rev, direction:exp.dir, status:row.status,
           link, file_path:row.file_path||null, lives_in_supabase:!!row.file_path, reason:"Moved here from "+d.doc_number+" Rev "+row.rev_number+" "+row.direction+" ("+entityRef+"): "+why.trim(), notes:row.notes||null, changed_by:row.changed_by||user?.username||"" });
@@ -4345,6 +4421,7 @@ function GridDriveScreen({ user }){
   const sa = user?.role==="super_admin" && !IS_LEVAFLOW_SITE;
   const [st,setSt] = useState(null); const [f,setF] = useState(null); const [dirty,setDirty] = useState(false); const [msg,setMsg] = useState(null); const [busy,setBusy] = useState("");
   const [guide,setGuide] = useState(false); const [log,setLog] = useState(null); const [pickRoot,setPickRoot] = useState(false); const [test,setTest] = useState(null);
+  const [links,setLinks] = useState(null); const [lq,setLq] = useState("");   // 2026-12-10T10:00:00Z: customer → folder links
   const load = async()=>{ const s = await driveStatus(true); setSt(s); if(s.ok) setF({ root:s.root_path||"", per_hour:s.limits.per_hour, per_day:s.limits.per_day, exp:s.key_expires_on||"" }); setDirty(false); };
   useEffect(()=>{ load(); },[]);
   if(!sa) return h("div",{ style:{ padding:20 } },"Grid setup is for the Super Admins ("+saNamesTxt()+").");
@@ -4382,7 +4459,16 @@ function GridDriveScreen({ user }){
         "Rename / move: the person who saved it, their head of department, a Super Admin, or anyone with a Correction code.", h("br"), "Delete (to the recycle bin): Super Admins only.")))),
     h("div",{ style:{ marginTop:12, display:"flex", gap:10, alignItems:"center" } },
       h("button",{ disabled:!dirty || !!busy, onClick:save, style:{ ...btnPrimary, opacity:(!dirty||busy)?.5:1 } }, busy || (dirty ? "Save" : "Saved ✓")),
-      h("button",{ onClick:loadLog, style:btnSmall },"📜 Drive log (last 200)")),
+      h("button",{ onClick:loadLog, style:btnSmall },"📜 Drive log (last 200)"),
+      h("button",{ onClick:async()=>setLinks(await driveClientsLoad(true)), style:btnSmall },"🔗 Customer folders")),
+    links ? h("div",{ style:{ marginTop:10, border:"1px solid "+colors.border, borderRadius:6, padding:"8px 10px" } },
+      h("div",{ style:{ display:"flex", gap:8, alignItems:"center", marginBottom:6 } }, h("b",{ style:{ fontSize:13 } },"🔗 Customer → folder ("+Object.keys(links).length+")"),
+        h("span",{ style:{ fontSize:11.5, color:colors.muted } },"Made the first time someone saves for a customer. Remove a wrong one — the next save asks again."),
+        h("input",{ value:lq, onChange:e=>setLq(e.target.value), placeholder:"Search", style:{ ...inputStyle, width:180, marginLeft:"auto", padding:"4px 7px", fontSize:12 } })),
+      h("div",{ style:{ maxHeight:"40vh", overflow:"auto" } }, h("table",{ style:{ borderCollapse:"collapse", width:"100%", fontSize:12 } }, h("tbody",null,
+        Object.values(links).filter(x=>!lq.trim() || (x.name+" "+x.path).toLowerCase().includes(lq.trim().toLowerCase())).sort((a,b)=>String(a.name).localeCompare(String(b.name))).map(x=>h("tr",{ key:x.name },
+          h("td",{ style:{ padding:"4px 6px", fontWeight:600 } }, x.name), h("td",{ style:{ padding:"4px 6px" } }, x.path), h("td",{ style:{ padding:"4px 6px", color:colors.muted, whiteSpace:"nowrap" } }, (x.by||"")+(x.at?" · "+fmtDMYTime(x.at):"")),
+          h("td",{ style:{ padding:"4px 6px" } }, h("button",{ onClick:async()=>{ if(!confirm("Remove the folder link of "+x.name+"? The next save for this customer asks for the folder again. Nothing in the Drive is changed.")) return; const r = await driveClientRemove(x.name, user); if(r.err){ alert(r.err); return; } setLinks(await driveClientsLoad(true)); }, style:{ ...btnSmall, color:"#a3312a" } },"Remove")))))))) : null,
     log ? h("div",{ style:{ marginTop:10, maxHeight:"45vh", overflow:"auto", border:"1px solid "+colors.border, borderRadius:6 } },
       h("table",{ style:{ borderCollapse:"collapse", width:"100%", fontSize:11.5 } }, h("tbody",null, log.map(r=>h("tr",{ key:r.id, style:{ background:r.ok?"#fff":"#fdecea" } },
         h("td",{ style:{ padding:"3px 6px", whiteSpace:"nowrap" } }, fmtDMYTime(r.at)), h("td",{ style:{ padding:"3px 6px" } }, r.username), h("td",{ style:{ padding:"3px 6px", fontWeight:600 } }, r.action),
@@ -4825,7 +4911,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
   if(isAdmin || isHrAdmin) groups.push({ label:"HR", tabs:[{key:"hr_home",label:"HR"},{key:"task_handover",label:"Hand Over Work"},{key:"calendar",label:"Calendar"}] });   // 2026-11-29T16:00:00Z HR & Payroll and the chart are inside HR   // 178
   groups.push(setupGroup);
   if(!IS_LEVAFLOW_SITE) groups.push({ label:"Drive", tabs:[{key:"drive",label:"📁 Drive"}] });   // 2026-12-10T08:00:00Z Drive build
-  if(isSuperAdmin) groups.push({ label:"Grid setup", tabs:[{key:"grid_setup",label:"⏱ Timings"},...(IS_LEVAFLOW_SITE?[]:[{key:"grid_drive",label:"📁 Drive"}]),{key:"sweeps",label:"🔄 Background jobs"},{key:"rights_grid",label:"Rights Grid"}] });   // 2026-12-10T06:00:00Z
+  if(isSuperAdmin) groups.push({ label:"Grid setup", tabs:[{key:"grid_setup",label:"⏱ Timings"},...(IS_LEVAFLOW_SITE?[]:[{key:"grid_drive",label:"📁 Drive setup"}]),{key:"sweeps",label:"🔄 Background jobs"},{key:"rights_grid",label:"Rights Grid"}] });   // 2026-12-10T06:00:00Z
   if(isAdmin) {
     groups.push({ label:"Admin", subgroups:[
       { label:"Health", tabs:[...(isSuperAdmin?[]:[{key:"sweeps",label:"🔄 Background jobs & health alarm"}]),...(isSuperAdmin?[{key:"siren_esc",label:"🚨 Siren escalations"}]:[])] },   // 2026-12-10T06:00:00Z: Super Admins find it in Grid setup   // 2026-11-26T10:00:00Z · 2026-11-27T07:00:00Z
@@ -16050,7 +16136,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
         twoCol(
           h("div",null, lbl("Status",true), statusCombo(add.status, v=>setAdd(a=>({...a,status:v})))),
           h("div",null, lbl(IS_LEVAFLOW_SITE?"Drive link":"Document file",true), linkInput(add.link, v=>setAdd(a=>({...a,link:v})), { category:cat, slNo:(add.sl && add.sl!=="__all__") ? add.sl : null, rev:0, dir:add.dir, docNumber:cat ? docNumberPrefix(cats, cat)+"-"+(docTypedClean(add.num)||"") : "" }))),
-        lbl("PDF file (optional)"), fileInput(f=>setAdd(a=>({...a,file:f})))),
+        ...(driveOn(DRIVE.st) ? [] : [lbl("PDF file (optional)"), fileInput(f=>setAdd(a=>({...a,file:f})))])),
       h("div",{style:{display:"flex",gap:8,justifyContent:"flex-end",marginTop:14}},
         h("button",{onClick:saveAdd,disabled:busy||!cat,style:{...btnPrimary,background:"#1f5c40",padding:"8px 16px",fontSize:12.5,opacity:(busy||!cat)?0.5:1}},busy?"Saving…":(add.how==="req"?"Add requirement":"Add and log Rev 0"))),
       newCatOpen && h(AddToMasterPanel,{table:"doc_category_tbl",valueCol:"value",fieldLabel:"Document Category",
@@ -16081,7 +16167,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
         twoCol(
           h("div",null, lbl("Status",true), statusCombo(rq.status, v=>setRq(x=>({...x,status:v})))),
           h("div",null, lbl(IS_LEVAFLOW_SITE?"Drive link":"Document file",true), linkInput(rq.link, v=>setRq(x=>({...x,link:v})), { category:r.category, slNo:r.item_sl_no, rev:0, dir:rq.dir, docNumber:docNumberPrefix(cats, r.category)+"-"+(docTypedClean(rq.num)||"") }))),
-        lbl("PDF file (optional)"), fileInput(f=>setRq(x=>({...x,file:f}))),
+        ...(driveOn(DRIVE.st) ? [] : [lbl("PDF file (optional)"), fileInput(f=>setRq(x=>({...x,file:f})))]),
         h("div",{style:{display:"flex",justifyContent:"flex-end",marginTop:12}},
           h("button",{onClick:saveRq,disabled:busy,style:{...btnPrimary,background:"#1f5c40",padding:"8px 16px",fontSize:12.5,opacity:busy?0.5:1}},busy?"Saving…":"Log Rev 0")))
     );
@@ -16172,7 +16258,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
         h("div",{style:{flex:1,minWidth:220}},
           h("div",{style:{fontSize:12.5,fontWeight:700}},"Next expected: Rev "+exp.rev+(exp.direction?" · "+(exp.direction==="In"?"In — the client's reply":"Out — we send it"):"")),
           h("div",{style:{fontSize:11.5,color:colors.muted}}, !last ? "No entries yet." : exp.direction==="In" ? "The last entry was Rev "+last.rev_number+" Out, so the reply on it comes back as Rev "+last.rev_number+" In." : "The reply on Rev "+last.rev_number+" is in; the revised document goes Out as Rev "+exp.rev+".")),
-        h("button",{onClick:()=>{ setNx(x=>({...blankNx, link:x.link, dir:exp.direction||"", status: isContract && exp.direction==="Out" && docInfoOnly(d, cats) ? "Info only – Sent for information" : ""})); setDirMissing(false); setNxOpen(true); },style:{...btnPrimary,background:"#1f5c40",padding:"8px 16px",fontSize:12.5}},"Log the next entry")) :
+        h("button",{onClick:()=>{ setNx(x=>({...blankNx, link:driveOn(DRIVE.st) ? "" : x.link, dir:exp.direction||"", status: isContract && exp.direction==="Out" && docInfoOnly(d, cats) ? "Info only – Sent for information" : ""})); setDirMissing(false); setNxOpen(true); },style:{...btnPrimary,background:"#1f5c40",padding:"8px 16px",fontSize:12.5}},"Log the next entry")) :
       h("div",{style:{border:"1px solid #1f5c40",background:"#fff",borderRadius:8,padding:"10px 14px"}},
         h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}},
           h("div",{style:{fontSize:12.5,fontWeight:700}},"New entry — "+d.doc_number+" · Rev "+rev+(exp.direction&&!override?" — the sequence says "+exp.direction:"")),
@@ -16191,7 +16277,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
           h("div",null, lbl("What changed",true), h("input",{value:nx.what,onChange:e=>setNx(x=>({...x,what:e.target.value})),placeholder:"e.g. Updated nozzle orientation",style:fld})),
           h("div",null, lbl("Notes",true), h("input",{value:nx.notes,onChange:e=>setNx(x=>({...x,notes:e.target.value})),style:fld}))),
         twoCol(
-          h("div",null, lbl("PDF file (optional)"), fileInput(f=>setNx(x=>({...x,file:f})))),
+          driveOn(DRIVE.st) ? h("div",null) : h("div",null, lbl("PDF file (optional)"), fileInput(f=>setNx(x=>({...x,file:f})))),
           openSame.length>0 ? h("div",null, lbl("Fulfils an open requirement?"),
             h("select",{value:nx.fulfil,onChange:e=>setNx(x=>({...x,fulfil:e.target.value})),style:fld},
               h("option",{value:""},"No"),
@@ -40298,6 +40384,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"10 Dec 2026", summary:"Built on 2026-12-10T10:00:00Z, on top of 2026-12-10T08:00:00Z. No SQL; the drive-gateway server code is updated too (deploy it before this site). DRIVE FIX, after the live test on order 250083. (1) Files now show inside the app: the viewer fetches the file and shows it (before, the browser treated it as a download and the preview stayed blank). (2) Customer folders: the first time anyone saves for a customer, the app asks which folder in Clients is theirs, offering the folders with similar names (e.g. Gasos for Gulf Automation Services & Oilfield Supplies (GASOS)), a search, Browse, or a new folder; it remembers the choice, so the existing Contract / Quotation folders are used. Drive setup › 🔗 Customer folders lists the links; a wrong one can be removed. (3) A new entry starts with an empty file box (it no longer carries the previous entry\u2019s file). (4) Grid setup item renamed 📁 Drive setup. (5) The old \"PDF file (optional)\" upload is hidden while the Drive is on. (6) A file that can\u2019t be found says to call a Super Admin. (7) The path at the top of the Drive no longer shows \"root\". (8) Saving says \"Making folders and saving…\" while new folders are made. Server: open returns the file address on personal Drives; old path-style links resolve; saves, moves and look-ups can start from a customer\u2019s linked folder."},
   { date:"10 Dec 2026", summary:"Built on 2026-12-10T08:00:00Z, on top of 2026-12-10T06:00:00Z. SQL: structure_drive_build_2026-12-10.sql (this site only) + the new drive-gateway server code. DRIVE BUILD + EXPIRY. (1) 📁 Drive tab for everyone: a Windows-style window on the company Drive — folder tree, breadcrumbs, search, right-click (Open, Copy link, Rename, Move to…, Delete), drag files in to save, drag onto a folder to move. Files open inside the app; nobody needs the Drive password. (2) Documents box: \"💾 Save to Drive\" replaces pasting a link — the file goes straight to Customer (as in CRM) › Contract / Quotation › number › document › RevN-Out / RevN-In, missing folders made with the right names; the Rev and Out/In come from Document Control. In entries can be \"No document received\" (approved by email, verbal OK, no reply). PDF preview has 💾 Save to Drive. Old Drive links open inside the app. (3) 🛠 Fix on every Out / In entry: Replace file, Add to this Rev, Move to correct place, Undo last entry. Nothing is deleted (wrong files renamed …-superseded-date); every fix logged. The saver fixes alone until someone acts on it; after that a Correction code from the head of the department (by post); for a head of department, a Super Admin. (4) Limits: 20 opens an hour, 50 a day; after hours 11 pm–3 am and Sunday 3 pm–Monday 3 am; past them the person is stopped and Super Admins get a bell; a Drive unblock code (Super Admin) opens for 2 hours. Delete (recycle bin) Super Admins only; rename/move by the saver, the head of department, a Super Admin or a Correction code. (5) Emergency: a Super Admin or the Technical Head switches the old way (paste links) on from the Drive tab; the old way also comes back by itself if the Drive is off or the key has expired. (6) Grid setup › 📁 Drive (Super Admins): connection, Test, top folder, limits, key expiry date, Drive log. EXPIRY BUILD: the Drive key expiry shows to Super Admins 30 days before and sirens every siren interval from 7 days before (and at once if the key fails); 📘 Renew Drive key — an interactive 7-step guide with Open-page buttons and a Test. (7) Everywhere the wording is now just “Drive”."},
   { date:"10 Dec 2026", summary:"Built on 2026-12-10T06:00:00Z, on top of 2026-12-10T05:00:00Z. SQL: structure_email_build_2026-12-10.sql (both companies, structural). EMAIL BUILD — the app works like email: data is read at sign-in and when ↻ Refresh is pressed; nothing re-reads by itself in the day. (1) Big \u201cUpdated hh:mm\u201d stamp beside ↻ Refresh on every screen (amber after 2 hours); ↻ Refresh re-reads the screen, My Day, cards, bells, approvals and calendars. (2) Timed re-reads removed: My Day, my steps, task-board approvals and bells, Order Status widgets, calendars, daily report button, master additions badge, quote stage check, and the HR prompts (were every minute). (3) Background jobs: no daytime sweeps. Night jobs run once a day, carried by the first sign-in after midnight; OA scores, Purchase plan, Gantt actual dates and Calendars run when their screen opens; the meeting list at sign-in; work at its trigger unchanged. Moved from every sign-in to the night: stale steps, OA late, open PO / OA, direct invoice reminders (was 30 min), billing cards (was 10 min), purchase document reminders. (4) ✓ Sent · ✓✓ Seen · Opened on cards a person sends (Seen when the receiver signs in or presses ↻; Opened when they click into it). (5) Server clock check at sign-in only; still-here signal every 30 min (was 2); sirens read and sound every 2 hours. (6) Grid setup on the ribbon (Super Admins): ⏱ Timings (sirens, still-here signal, sign-out after no use), 🔄 Background jobs (was Admin › Health), Rights Grid (was Access control)." },
   { date:"10 Dec 2026", summary:"Built on 2026-12-10T05:00:00Z, on top of 2026-12-09T16:00:00Z. No SQL. OA ROUTE BUILD. (1) MODEL on an OA Sl No: \"✎ Set model\" / \"✎ Change model\" while the OA is in Draft, and on legacy-load Sl Nos at any time — Technical Head post, VP posts, Super Admin. A change needs a reason; a route card with no entries is remade on the new model's template, one with entries stops the change (Production Manager clears it first). Description, BOM and price untouched; kept in the audit history. (2) CUSTOM-ROUTE Sl Nos on the OA show their route (\"Route not set — the OA can't be issued\" until answered). \"Set the route\" (Technical Head / VP posts / Super Admin; changeable while the OA is in Draft): Is this a bought-out item (BOI)? → Does it need a route card? BOI with no route card = no Production BOM, no route card, bought complete through PO › + Traded Sl No (no MD concurrence, no code, no permission). Otherwise a route card: from a route template, or BUILT ON THE OA on a grid the app proposes (sections, steps, Production / QC, QC format, hold) — saved as the Sl No's route card at once; it is the starting card. (3) ROUTE CARDS: Production and QC (Production Manager / supervisor / Factory Manager / QC posts) add, edit (✎) and remove (✕) lines; a line that already has entries is removed by the QC Manager or Production Manager post after a confirm, or by anyone else with a ROUTE CARD DELETE CODE that those posts give from the card (🔑, one line, 24 hours)." },
