@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-10T10:30:00Z";
+  var APP_BUILD_VERSION = "2026-12-10T12:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -715,14 +715,44 @@ const HW = { log:[], pending:new Map(), seq:0, born:Date.now() };
 // once, and any Refresh / Reload button drops them all — so your own changes always show. Live lists (task cards, bells, approvals, incidents,
 // audit, HR requests, attendance) are never kept.
 const RC = new Map(), RC_INF = new Map(), RC_BUST = new Map(); const RC_TTL = 90e3;
+// 2026-12-10T12:00:00Z LOAD — KEPT LOOK-UPS. Masters (rates, models, specs, grades, shapes, units, items…) are read once and kept in this browser till
+// a Refresh / Reload button, a save to that table here, or 4 hours; people look-ups (employee, post holders, vendors) for 30 minutes. Same-moment
+// identical reads share one request. A different user signing in on this browser starts clean.
+const MC = new Map(), MC_INF = new Map(); let MC_USER = null;
+const MC_LONG = /^(material_rates|material_spec|model_tbl|grade_tbl|materials_shape|uom_tbl|item_tbl|component_item_tbl|subassembly_tbl|department_tbl|doc_category_tbl|doc_status_tbl|doc_format_tbl|route_template_tbl|cal_holiday_tbl|material_rate_vendor_tbl|package_name_tbl)$/;
+const MC_SHORT = /^(employee_tbl|post_holder_tbl|vendor_tbl)$/;
+const RPC_READONLY = /^rpc\/(app_now|tfy_counts|list_public_tables|fmq_sl_no_usage)$/;
+function mcClear(t){ if(!t || t==="*"){ MC.clear(); return; } for(const k of Array.from(MC.keys())) if(k.split("|")[0]===t) MC.delete(k); }
 const RC_LIVE = /^(task_tbl|notifications_tbl|notification|bell|app_incident_tbl|audit_log|hr_request_tbl|att_|issue|app_issue|chat|activity_log_tbl|pending_step_tbl|approval|app_users|user_session|sweep|app_lock)/i;
 function rcTbl(u){ return String(u||"").replace(/^.*\/rest\/v1\//,"").split("?")[0]; }
-function rcBust(t){ const now = Date.now(); if(!t || t==="*"){ RC.clear(); RC_BUST.set("*", now); return; } for(const k of Array.from(RC.keys())) if(k.split("|")[0]===t) RC.delete(k); RC_BUST.set(t, now); }
+function rcBust(t){ const now = Date.now(); try{ mcClear(t); }catch(e){} if(!t || t==="*"){ RC.clear(); RC_BUST.set("*", now); return; } for(const k of Array.from(RC.keys())) if(k.split("|")[0]===t) RC.delete(k); RC_BUST.set(t, now); }
 (function(){ try{ const F = window.fetch; if(!F || F.__rc) return;
   const nf = function(input, init){ try{ const url = typeof input==="string" ? input : (input && input.url) || ""; const m = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
-      if(m!=="GET" && m!=="HEAD" && /\/rest\/v1\//.test(url)){ const t = rcTbl(url); rcBust(/^rpc\//.test(t) ? "*" : t); } }catch(e){}
+      if(m!=="GET" && m!=="HEAD" && /\/rest\/v1\//.test(url)){ const t = rcTbl(url); if(!RPC_READONLY.test(t)) rcBust(/^rpc\//.test(t) ? "*" : t); } }catch(e){}
     return F.apply(this, arguments); };
   nf.__rc = true; nf.__hw = F.__hw; window.fetch = nf; }catch(e){} })();
+(function(){ try{ const F = window.fetch; if(!F || F.__mc) return;   // 2026-12-10T12:00:00Z: kept look-ups (see MC above)
+  const hget = (input, init, n)=>{ try{ const h = (init && init.headers) || (input && input.headers) || {}; if(typeof h.get==="function") return h.get(n)||""; for(const k in h) if(k.toLowerCase()===n.toLowerCase()) return String(h[k]||""); }catch(e){} return ""; };
+  const nf = function(input, init){
+    try{ const url = typeof input==="string" ? input : (input && input.url) || ""; const m = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      if(m==="GET" && /\/rest\/v1\//.test(url)){ const t = rcTbl(url); const long = MC_LONG.test(t), short = !long && MC_SHORT.test(t);
+        if(long || short){
+          const u = window.__sessUser || ""; if(u!==MC_USER){ MC.clear(); MC_USER = u; }
+          const key = t+"|"+url+"|"+hget(input,init,"Accept")+"|"+hget(input,init,"Prefer")+"|"+hget(input,init,"Range");
+          const make = (c)=> new Response([101,204,205,304].includes(c.status) ? null : c.body, { status:c.status, statusText:c.statusText, headers:c.headers });
+          const c = MC.get(key); if(c && Date.now()-c.at < (long ? 4*3600e3 : 30*60e3)) return Promise.resolve(make(c));
+          let inf = MC_INF.get(key);
+          if(!inf){ const started = Date.now();
+            inf = F.apply(this, arguments).then(async r=>{
+                const body = await r.text(); const c2 = { at:Date.now(), status:r.status, statusText:r.statusText, headers:Array.from(r.headers.entries()), body };
+                if(r.status!==200 && r.status!==206) return c2;
+                const b = Math.max(RC_BUST.get(t)||0, RC_BUST.get("*")||0);
+                if(body.length < 3e6 && b < started) { MC.set(key, c2); if(MC.size > 600) Array.from(MC.keys()).slice(0, 150).forEach(k=>MC.delete(k)); }
+                return c2; }).finally(()=>MC_INF.delete(key));
+            MC_INF.set(key, inf); }
+          return inf.then(c2=> make(c2)); } } }catch(e){}
+    return F.apply(this, arguments); };
+  nf.__mc = true; nf.__rc = F.__rc; nf.__hw = F.__hw; window.fetch = nf; }catch(e){} })();
 try{ document.addEventListener("click", (e)=>{ try{ const b = e.target && e.target.closest && e.target.closest("button"); if(b && /\b(refresh|reload)\b/i.test(b.textContent||"")) rcBust("*"); }catch(x){} }, true); }catch(e){}
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 // ===================================================================================================================
@@ -4259,9 +4289,15 @@ function DriveClientPick({ user, client, onPicked, onClose }){
     const r = await driveCall("list", { path:st.root_path||"" }); if(!r.ok){ setErr(r.why); return; }
     DRIVE_ROOTLIST = { folder:r.folder, items:r.items.filter(i=>i.folder) }; DRIVE_ROOTLIST_AT = Date.now(); setList(DRIVE_ROOTLIST); })(); },[]);
   const toks = driveTokens(client);
-  const scored = !list ? [] : list.items.map(f=>{ const nm = f.name.toLowerCase(); return { f, n:toks.filter(t=>nm.includes(t)).length }; });
+  // 2026-12-11 ranking: a rare word (GASOS) counts far more than common ones (Oilfield, Supplies); a folder that IS that word, or starts with it, comes first
+  const df = useMemo(()=>{ const m = {}; if(list) toks.forEach(t=>{ m[t] = list.items.filter(f=>f.name.toLowerCase().includes(t)).length; }); return m; },[list]);   // eslint-disable-line
+  const scored = !list ? [] : list.items.map(f=>{ const nm = f.name.toLowerCase(); let n = 0;
+    toks.forEach(t=>{ if(!nm.includes(t)) return; n += 1/Math.log2(2+(df[t]||1)); const rest = nm.replace(/[^a-z0-9]+/g," ").trim(); if(rest===t) n += 3; else if(new RegExp("^"+t.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"[^a-z]").test(nm)) n += 1.5; });
+    return { f, n }; });
   const ql = q.trim().toLowerCase();
   const shown = ql ? scored.filter(x=>x.f.name.toLowerCase().includes(ql)).slice(0,40) : scored.filter(x=>x.n>0).sort((a,b)=>b.n-a.n || a.f.name.localeCompare(b.f.name)).slice(0,15);
+  const [peek,setPeek] = useState({});   // what is inside the selected folder, so the right one is easy to tell
+  useEffect(()=>{ if(!sel || peek[sel.id]) return; driveCall("list", { id:sel.id }).then(r=>{ if(r.ok) setPeek(p=>({ ...p, [sel.id]:r.items.filter(i=>i.folder).map(i=>i.name+(i.items!=null?" ("+i.items+")":"")).slice(0,8) })); }); },[sel]);   // eslint-disable-line
   const use = async(folder)=>{ setBusy("Linking…"); const r = await driveClientSave(client, folder, user); setBusy(""); if(r.err){ setErr(r.err); return; } onPicked(folder); };
   const makeNew = async()=>{ if(!list) return; if(!confirm("Make a new folder “"+client+"” in "+([list.folder.path, list.folder.name].filter(Boolean).join(" › "))+"?\n\nDo this only if the customer has no folder yet.")) return;
     setBusy("Making the folder…"); const r = await driveCall("mkdir", { parentId:list.folder.id, name:client }); setBusy("");
@@ -4270,12 +4306,13 @@ function DriveClientPick({ user, client, onPicked, onClose }){
     h("div",{ style:{ fontSize:15, fontWeight:700 } },"📁 Which folder is "+client+"'s?"),
     h("div",{ style:{ fontSize:12.5, color:colors.muted, margin:"4px 0 8px", lineHeight:1.5 } },"This is the first file saved for this customer. Pick their folder in Clients — the app remembers it, so nobody is asked again. The folders below have similar names."),
     err ? h(DriveMsg,{ tone:"bad" }, err) : null,
-    !list && !err ? h("div",{ style:{ color:colors.muted, fontSize:12.5 } },"Reading the customer folders…") : null,
+    !list && !err ? h("div",{ style:{ color:colors.muted, fontSize:12.5 } },"Reading the customer folders… (up to half a minute the first time)") : null,
     list ? h("input",{ value:q, onChange:e=>setQ(e.target.value), placeholder:"🔍 Not in the list? Type part of the folder name", style:{ ...inputStyle, width:"100%", marginBottom:6 } }) : null,
     list ? h("div",{ style:{ maxHeight:"40vh", overflow:"auto", border:"1px solid "+colors.border, borderRadius:6 } },
       shown.length===0 ? h("div",{ style:{ padding:12, fontSize:12.5, color:colors.muted } }, ql ? "No folder matches “"+q+"”." : "No folder with a similar name. Type part of the name above, or make a new folder.") :
       shown.map(({ f })=>h("label",{ key:f.id, style:{ display:"flex", gap:8, alignItems:"center", padding:"6px 9px", borderBottom:"1px solid #f0efe8", cursor:"pointer", background:sel&&sel.id===f.id?"#eef7f0":"#fff", fontSize:12.5 } },
         h("input",{ type:"radio", checked:!!(sel && sel.id===f.id), onChange:()=>setSel(f) }), "📁 "+f.name, h("span",{ style:{ marginLeft:"auto", fontSize:11, color:colors.mutedLight } }, f.items!=null ? f.items+" items" : "")))) : null,
+    sel ? h("div",{ style:{ fontSize:12, color:"#0c447c", background:"#eef3fd", borderRadius:6, padding:"5px 9px", marginTop:6 } }, "Inside “"+sel.name+"”: ", peek[sel.id] ? (peek[sel.id].length ? peek[sel.id].join(" · ") : "no folders") : "reading…") : null,
     busy ? h("div",{ style:{ fontSize:12, color:"#0c447c", marginTop:6 } },"⏳ "+busy) : null,
     h("div",{ style:{ display:"flex", gap:8, marginTop:10, flexWrap:"wrap" } },
       h("button",{ onClick:makeNew, disabled:!list || !!busy, style:btnSmall },"+ New folder “"+client+"”"),
@@ -40386,6 +40423,8 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"10 Dec 2026", summary:"Built on 2026-12-10T12:00:00Z, on top of 2026-12-10T11:00:00Z (everything from the morning builds stays). No SQL, no server change. LOAD PER CLICK (incidents of Edwin, Purchase Register, and Senthil, Order Acceptance, 10 Dec): after a save, send, mark sent, green signal, amendment or back to Draft on a PO, the Purchase Register reads only that PO and its lines again, not every PO and every line twice. Masters (material rates, specs, models, grades, shapes, units, items, components, sub-assemblies, departments, document categories / statuses / formats, route templates, holidays, rate vendors, package names) are read once and kept in this browser until a Refresh / Reload button, a save to that table here, or 4 hours; employee, post holder and vendor look-ups are kept 30 minutes; two parts of a screen asking the same thing at the same moment share one read; another user signing in on the same browser starts clean. Read-only server calls (server time and counts) no longer drop the shared lists. INCIDENTS: a busy minute while the person is clicking is now “Heavy screen — too much reading per click” (no need to close the app); “Runaway load — one screen in a loop” only when nobody was clicking. The report lists the failed requests of the last 10 minutes." },
+  { date:"10 Dec 2026", summary:"Built on 2026-12-10T11:00:00Z, on top of 2026-12-10T10:30:00Z. No SQL, no server change. DRIVE FIX 3, from the re-test: the customer-folder question ranks rare words first (GASOS before Oilfield / Supplies), so the right folder is at the top; picking a folder shows what is inside it (e.g. CONTRACT (5) · Quotation (63)); it says reading the folders can take half a minute the first time. Re-test passed on order 250083: the save went to Clients › Gasos › CONTRACT › 250083 › Other Documents › Rev2-Out and the file opened over the whole screen."},
   { date:"10 Dec 2026", summary:"Built on 2026-12-10T10:30:00Z, on top of 2026-12-10T10:00:00Z. No SQL, no server change. DRIVE FIX 2, from the re-test: the file viewer now opens over the whole screen (it was squeezed into the top bar, because the bar is sticky). Files show inside the app — tested on an old Document Control link of order 250083."},
   { date:"10 Dec 2026", summary:"Built on 2026-12-10T10:00:00Z, on top of 2026-12-10T08:00:00Z. No SQL; the drive-gateway server code is updated too (deploy it before this site). DRIVE FIX, after the live test on order 250083. (1) Files now show inside the app: the viewer fetches the file and shows it (before, the browser treated it as a download and the preview stayed blank). (2) Customer folders: the first time anyone saves for a customer, the app asks which folder in Clients is theirs, offering the folders with similar names (e.g. Gasos for Gulf Automation Services & Oilfield Supplies (GASOS)), a search, Browse, or a new folder; it remembers the choice, so the existing Contract / Quotation folders are used. Drive setup › 🔗 Customer folders lists the links; a wrong one can be removed. (3) A new entry starts with an empty file box (it no longer carries the previous entry\u2019s file). (4) Grid setup item renamed 📁 Drive setup. (5) The old \"PDF file (optional)\" upload is hidden while the Drive is on. (6) A file that can\u2019t be found says to call a Super Admin. (7) The path at the top of the Drive no longer shows \"root\". (8) Saving says \"Making folders and saving…\" while new folders are made. Server: open returns the file address on personal Drives; old path-style links resolve; saves, moves and look-ups can start from a customer\u2019s linked folder."},
   { date:"10 Dec 2026", summary:"Built on 2026-12-10T08:00:00Z, on top of 2026-12-10T06:00:00Z. SQL: structure_drive_build_2026-12-10.sql (this site only) + the new drive-gateway server code. DRIVE BUILD + EXPIRY. (1) 📁 Drive tab for everyone: a Windows-style window on the company Drive — folder tree, breadcrumbs, search, right-click (Open, Copy link, Rename, Move to…, Delete), drag files in to save, drag onto a folder to move. Files open inside the app; nobody needs the Drive password. (2) Documents box: \"💾 Save to Drive\" replaces pasting a link — the file goes straight to Customer (as in CRM) › Contract / Quotation › number › document › RevN-Out / RevN-In, missing folders made with the right names; the Rev and Out/In come from Document Control. In entries can be \"No document received\" (approved by email, verbal OK, no reply). PDF preview has 💾 Save to Drive. Old Drive links open inside the app. (3) 🛠 Fix on every Out / In entry: Replace file, Add to this Rev, Move to correct place, Undo last entry. Nothing is deleted (wrong files renamed …-superseded-date); every fix logged. The saver fixes alone until someone acts on it; after that a Correction code from the head of the department (by post); for a head of department, a Super Admin. (4) Limits: 20 opens an hour, 50 a day; after hours 11 pm–3 am and Sunday 3 pm–Monday 3 am; past them the person is stopped and Super Admins get a bell; a Drive unblock code (Super Admin) opens for 2 hours. Delete (recycle bin) Super Admins only; rename/move by the saver, the head of department, a Super Admin or a Correction code. (5) Emergency: a Super Admin or the Technical Head switches the old way (paste links) on from the Drive tab; the old way also comes back by itself if the Drive is off or the key has expired. (6) Grid setup › 📁 Drive (Super Admins): connection, Test, top folder, limits, key expiry date, Drive log. EXPIRY BUILD: the Drive key expiry shows to Super Admins 30 days before and sirens every siren interval from 7 days before (and at once if the key fails); 📘 Renew Drive key — an interactive 7-step guide with Open-page buttons and a Test. (7) Everywhere the wording is now just “Drive”."},
@@ -69693,6 +69732,20 @@ function PurchaseRegisterScreen({ user }){
       setP((pos||[]).map(p=>({ ...p, stage: p.stage || (p.status==="Closed"?"Received":p.status==="Cancel"?"Cancelled":"Sent"), source: p.source || "Register" }))); setL(by); setErr("");
     }catch(e){ setErr(e.message||String(e)); setP([]); }
   },[]);
+  // 2026-12-10T12:00:00Z LOAD: after a save / send / mark sent on one PO, only that PO and its lines are read again (not the whole register)
+  const refreshOne = useCallback(async(no)=>{
+    if(!no){ load(); return; }
+    try{
+      const [{ data: p, error: e1 }, { data: its, error: e2 }] = await Promise.all([ sb.from("po_register").select("*").eq("po_no",no).maybeSingle(),
+        sb.from("po_register_items").select("id,po_no,sl,shape,spec,grade,size,description,item,qty,count_uom,rate,price_basis,unit_wt,amount,received_qty,line_kind,source").eq("po_no",no) ]);
+      if(e1 || e2){ load(); return; }
+      const ls = (its||[]).slice().sort((x,y)=>(x.sl||0)-(y.sl||0));
+      setL(m=>{ const n = { ...m }; if(p) n[no] = ls; else delete n[no]; return n; });
+      setP(arr=>{ const a = (arr||[]).filter(x=>x.po_no!==no); if(!p) return a;
+        const row = { ...p, stage: p.stage || (p.status==="Closed"?"Received":p.status==="Cancel"?"Cancelled":"Sent"), source: p.source || "Register" };
+        const k = (arr||[]).findIndex(x=>x.po_no===no); if(k<0) return [row, ...a]; const b = (arr||[]).slice(); b[k] = row; return b; });
+    }catch(e){ load(); }
+  },[load]);
   useEffect(()=>{ load(); purWho(user).then(setWho); },[load]);
   useEffect(()=>{ if(!P || !PUR_OPEN_TARGET) return; const t = PUR_OPEN_TARGET; PUR_OPEN_TARGET = null; const p = P.find(x=>x.po_no===t.po_no); if(p) setOpen({ id:p.id }); },[P]);
   useEffect(()=>{ const f = ()=>{ if(P && PUR_OPEN_TARGET){ const t = PUR_OPEN_TARGET; PUR_OPEN_TARGET = null; const p = P.find(x=>x.po_no===t.po_no); if(p) setOpen({ id:p.id }); } }; window.addEventListener("flo-open-tab", f); return ()=>window.removeEventListener("flo-open-tab", f); },[P]);
@@ -69782,7 +69835,7 @@ function PurchaseRegisterScreen({ user }){
             h("td",{style:{...td,fontSize:11.5}}, p.owner_name||p.created_by||""));
         }))),
       shown.length>limit ? h("div",{style:{padding:10,textAlign:"center"}}, h("button",{onClick:()=>setLimit(n=>n+300),style:btnSmall},"Show more ("+(shown.length-limit)+" left)")) : null),
-    open ? h(PurchaseOrderEditor,{ user, who, poId:open.id||null, createKind:open.create||null, onClose:()=>setOpen(null), onChanged:load }) : null,
+    open ? h(PurchaseOrderEditor,{ user, who, poId:open.id||null, createKind:open.create||null, onClose:()=>setOpen(null), onChanged:(no)=>refreshOne(no) }) : null,
     lists ? h(PurListsDialog,{ user, onClose:()=>setLists(false) }) : null);
 }
 
@@ -69842,6 +69895,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
   useEffect(()=>{ sb.from("department_tbl").select("department").order("department").then(({ data })=>setPoDepts((data||[]).map(d=>d.department).filter(Boolean))).catch(()=>{}); },[]);
   const [who,setWho] = useState(whoIn||null);
   const [po,setPo] = useState(null); const [lines,setLines] = useState([]); const [dirty,setDirty] = useState(false);
+  const poNoRef = useRef(""); if(po && po.po_no) poNoRef.current = po.po_no;   // 2026-12-10T12:00:00Z: the register refreshes only this PO
   // 2026-11-01T09:00:00Z: each PO step (made, sent for approval, approved, sent, amended, cancelled, saved) updates the Gantt's actual dates
   const pgaKey = po ? [po.po_no, po.stage, po.status, po.submitted_at, po.approved_pm_at, po.sent_at, po.rev, po.contract_ref, po.updated_at].join("|") : "";
   useEffect(()=>{ if(po && po.contract_ref && po.po_no) pgaSoon(po.contract_ref, (whoIn&&whoIn.name)||user?.username||""); },[pgaKey]);
@@ -70118,7 +70172,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
           const prov = await sfIsProvisional(nl.shape, nl.spec, nl.grade);
           await sfLog({ stage:"PO", doc:p.po_no, po_no:p.po_no, po_line:String(nl.sl||o.sl||""), contract:p.contract_ref||null, shape:nl.shape||null, spec:nl.spec||null, grade:nl.grade||null, was:[o.shape,o.spec,o.grade].map(x=>T(x)||"—").join(" · "), provisional:prov }); } }catch(e){}
       setPo({ ...p, terms:p.terms||{} }); setLines((ls||[]).sort((a,b)=>(a.sl||0)-(b.sl||0)).map(l=>({ ...l, _k:l.id }))); setDirty(false);
-      setMsg("Saved as "+p.po_no+" (Draft)."); onChanged && onChanged();
+      setMsg("Saved as "+p.po_no+" (Draft)."); poNoRef.current = p.po_no; onChanged && onChanged(p.po_no);
       return p;
     }catch(e){ alert("Could not save: "+(e.message||e)); return null; }
     finally{ setBusy(false); }
@@ -70148,7 +70202,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
     await notifyPeople(to, purKindLabel(p.po_kind)+" "+p.po_no+" ("+p.vendor_name+", Rs "+purMoney(purCalc(p,lines).net)+") is waiting for your approval — Purchase → Purchase Register.", "info",
       { kind:"act", open:{ po:p.po_no }, target:'[data-testid="po-approve-pm"]', group:"po:"+p.po_no,
         help:{ btn:"Go and approve", what:"Approve "+p.po_no, do:["Check the vendor, the rates and the footer charges (P&F, transport, taxes).","For a 3.2 PO, fill the inspection stages when it asks.","Press Approve. It then goes to the buyer to send to the vendor."] } });
-    setPo(x=>({ ...x, submitted_by:who.name, submitted_at:now })); setMsg("Sent for approval to "+(to.length?to.join(", ")+" (Purchase Manager)":"the Purchase Manager (post vacant — tell "+POST_VACANT_CONTACT+")")+"."+(mtcIs32(po.mtc) && !mtcStagesOk(po.mtc) ? " The 3.2 inspection stages are left for the Purchase Manager to fill." : "")); onChanged && onChanged();
+    setPo(x=>({ ...x, submitted_by:who.name, submitted_at:now })); setMsg("Sent for approval to "+(to.length?to.join(", ")+" (Purchase Manager)":"the Purchase Manager (post vacant — tell "+POST_VACANT_CONTACT+")")+"."+(mtcIs32(po.mtc) && !mtcStagesOk(po.mtc) ? " The 3.2 inspection stages are left for the Purchase Manager to fill." : "")); onChanged && onChanged(poNoRef.current);
   };
   const approve = async(which, stagesIn)=>{   // 237: the Purchase Manager's approval completes it; a 3.2 PO needs its inspection stages
     if(dirty){ alert("Save first."); return; }
@@ -70195,7 +70249,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
         { kind:"open", open:{ po:po.po_no }, help:{ btn:"Open the PO", what:"Send "+po.po_no+" to "+po.vendor_name, do:["Open the PO and press PDF.","Send it to the vendor.","Press Mark as sent — within "+STALE_DAYS+" days."] } });
       setMsg("Approved. "+(po.owner_name||"The owner")+" has a card to send it; it goes stale in "+STALE_DAYS+" days."+(patch.wo_hold ? " It goes to the vendor ON HOLD (W/O of "+patch.wo_hold_cn+" not released) — the PDF says so." : ""));
     }
-    onChanged && onChanged();
+    onChanged && onChanged(poNoRef.current);
   };
   const pdf = async()=>{
     { const g = lineGate("the PDF"); if(g){ alert(g); return; } }   // 2026-11-22T18:30:00Z
@@ -70209,7 +70263,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
     const note = await appPromptBox(early ? "The W/O of "+still.join(", ")+" is not released yet. Lifting the vendor hold early is the Purchase Manager post's decision.\n\nWhy must "+(po.vendor_name||"the vendor")+" start now? (required)" : "How was "+(po.vendor_name||"the vendor")+" told to start? (e.g. mail dated …, call with …) (required)", "", { title: early ? "Lift the vendor hold early — "+po.po_no : "Green signal given — "+po.po_no });
     if(note===null) return; if(!String(note).trim()){ alert("Say "+(early?"why the vendor starts now":"how the vendor was told")+". Nothing was saved."); return; }
     const r = await poGreenGive(po, who.name, String(note).trim(), early); if(r.error){ alert(r.error); return; }
-    setPo(p=>({ ...p, green_at:r.at, green_by:who.name, green_note:String(note).trim() })); setMsg("✓ Green signal recorded"+(early?" (hold lifted early)":"")+" — the card and its siren are closed."); onChanged && onChanged();
+    setPo(p=>({ ...p, green_at:r.at, green_by:who.name, green_note:String(note).trim() })); setMsg("✓ Green signal recorded"+(early?" (hold lifted early)":"")+" — the card and its siren are closed."); onChanged && onChanged(poNoRef.current);
   };
   const markSent = async()=>{
     const d = sentDlg; if(!d.on){ alert("Give the date it was sent."); return; } if(!String(d.to||"").trim()){ alert("Say to whom it was sent."); return; }
@@ -70220,7 +70274,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
     await stepDone(po.po_kind, po.po_no, "sent", who.name, "Sent to "+d.to.trim()+" by "+d.how+" on "+fmtDMY(d.on)+(d.note?" — "+d.note:""));
     await logAudit("UPDATE","po_register",po.po_no,"Marked as sent: "+d.to+" · "+d.how+" · "+fmtDMY(d.on)+(!isOwner && po.owner_name ? " — by "+who.name+" for "+po.owner_name+" (Purchase Manager post)" : ""),user.username||"");
     try{ await pbReleaseTold(po.po_no, who.name); }catch(e){}   // 2026-12-04T02:00:00Z: Accounts asked for this release
-    setPo(p=>({ ...p, ...patch })); setSentDlg(null); setMsg("Marked as sent."); stepRefresh(user); onChanged && onChanged();
+    setPo(p=>({ ...p, ...patch })); setSentDlg(null); setMsg("Marked as sent."); stepRefresh(user); onChanged && onChanged(poNoRef.current);
   };
   const revise = async(reason, what)=>{   // 217: Amend PO
     const now = new Date().toISOString();
@@ -70248,7 +70302,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
     await stepCloseFor(po.po_kind, po.po_no, "Amendment "+patch.rev+": "+reason, who.name);
     await logAudit("UPDATE","po_register",po.po_no,"Amendment "+patch.rev+" started: "+reason+((what||[]).length?" ("+what.join(", ")+")":""),user.username||"");
     setPo(p=>({ ...p, ...patch })); setRevs(r=>[...r, { rev:Number(po.rev)||0, reason, what:what||[], created_by:who.name, created_at:now }]); setReasonDlg(null); setAmdDlg(null); setTab("po");
-    setMsg("Amendment "+patch.rev+" is a Draft: change it, save, and send for approval again. The PDF carries an Amendment cover and the was → now sheet."); stepRefresh(user); onChanged && onChanged();
+    setMsg("Amendment "+patch.rev+" is a Draft: change it, save, and send for approval again. The PDF carries an Amendment cover and the was → now sheet."); stepRefresh(user); onChanged && onChanged(poNoRef.current);
   };
   const reopen = async(reason)=>{   // 217: approved, not yet sent — back to Draft, same number
     const now = new Date().toISOString();
@@ -70256,7 +70310,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
     const { error } = await sb.from("po_register").update(patch).eq("id",po.id); if(error){ alert("Could not reopen: "+error.message); return; }
     await stepCloseFor(po.po_kind, po.po_no, "Reopened to edit before sending: "+reason, who.name);
     await logAudit("UPDATE","po_register",po.po_no,"Reopened to edit (not yet sent): "+reason,user.username||"");
-    setPo(p=>({ ...p, ...patch })); setReasonDlg(null); setMsg("Back to Draft: change it, save and send for approval again."); stepRefresh(user); onChanged && onChanged();
+    setPo(p=>({ ...p, ...patch })); setReasonDlg(null); setMsg("Back to Draft: change it, save and send for approval again."); stepRefresh(user); onChanged && onChanged(poNoRef.current);
   };
   const cancelPo = async(reason)=>{
     const now = new Date().toISOString();
@@ -70264,7 +70318,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
     const { error } = await sb.from("po_register").update(patch).eq("id",po.id); if(error){ alert("Could not cancel: "+error.message); return; }
     await stepCloseFor(po.po_kind, po.po_no, "PO cancelled: "+reason, who.name);
     await logAudit("UPDATE","po_register",po.po_no,"Cancelled: "+reason,user.username||"");
-    setPo(p=>({ ...p, ...patch })); setReasonDlg(null); stepRefresh(user); onChanged && onChanged();
+    setPo(p=>({ ...p, ...patch })); setReasonDlg(null); stepRefresh(user); onChanged && onChanged(poNoRef.current);
   };
   const close = ()=>{ if(dirty && !confirm("Close without saving the changes?")) return; setUnsavedGuard(false); onClose(); };
   // 2026-11-30T09:00:00Z: the half-made PO
@@ -75790,6 +75844,9 @@ async function hwPoll(){
     shown.push(n.id); try{ localStorage.setItem("hw_shown", JSON.stringify(shown.slice(-50))); }catch(e){}
     hwShow({ id:n.id, kind:n.kind, title:n.title, message:n.message, todo:(n.details||{}).todo||"", details:n.details||{}, raised_by:n.raised_by, raised_at:n.raised_at, recovered_at:n.recovered_at });
   }catch(e){} }
+if(!window.__hwActsWired){ window.__hwActsWired = true; window.__hwActs = [];   // 2026-12-10T12:00:00Z: clicks / keys, to tell a loop from a heavy screen (only times are kept)
+  const act = ()=>{ const a = window.__hwActs; a.push(Date.now()); if(a.length > 200) a.splice(0, 100); };
+  try{ document.addEventListener("pointerdown", act, true); document.addEventListener("keydown", (e)=>{ if(e.key==="Enter" || e.key==="Tab") act(); }, true); }catch(e){} }
 function hwCheck(){
   try{ const up = Date.now()-HW.born;
     const fails = hwRecent(HW_T.dbWin, x=>(x.st===0 || x.st>=500) && x.tbl!=="app_incident_tbl"), slow = hwSlow();
@@ -75803,7 +75860,11 @@ function hwCheck(){
     // 2026-11-27T09:00:00Z: a loop keeps going — raise only when the minute before was busy too. One heavy action (opening a big screen,
     // ↻ Refresh, switching company) is a burst, not a loop, and no longer raises the alarm.
     const trail = (window.__tabTrail||[]).filter(x=>Date.now()-x.at < 180e3).map(x=>x.tab);
-    if(up > 180e3 && n60 > HW_T.loopN && nPrev > HW_T.loopN*0.6 && String(window.__curTab||"")!=="data_backup" && !(window.__hwQuiet && Date.now()-window.__hwQuiet < 180e3)) hwRaise("loop", "Runaway load — one screen in a loop", "This browser made "+n60+" requests in the last minute and "+nPrev+" the minute before (normal is well under 100). Screen: "+String(window.__curTab||"—")+(trail.length>1?" (screens in the last 3 min: "+trail.join(" → ")+")":"")+".", "Close and reopen the app on this computer. Send the incident report to Claude to find the loop.", { n60, top:hwTop(60e3, null, 8) });
+    if(up > 180e3 && n60 > HW_T.loopN && nPrev > HW_T.loopN*0.6 && String(window.__curTab||"")!=="data_backup" && !(window.__hwQuiet && Date.now()-window.__hwQuiet < 180e3)){   // 2026-12-10T12:00:00Z: loop (no clicks) vs heavy screen (the person is working and each click reads too much)
+      const acts = (window.__hwActs||[]).filter(t=>Date.now()-t < 120e3).length; const failed = hwTop(600e3, x=>x.st===0 || x.st>=400, 8);
+      const what = "This browser made "+n60+" requests in the last minute and "+nPrev+" the minute before (normal is well under 100). Screen: "+String(window.__curTab||"—")+(trail.length>1?" (screens in the last 3 min: "+trail.join(" → ")+")":"")+".";
+      if(acts >= 3) hwRaise("heavy", "Heavy screen — too much reading per click", what+" The person was working ("+acts+" clicks / keys in 2 minutes): each click reads a lot. Nothing is stuck.", "No need to close the app. Send the incident report to Claude so this screen can be made to read less.", { n60, acts, top:hwTop(60e3, null, 8), failed });
+      else hwRaise("loop", "Runaway load — one screen in a loop", what+" Nobody was clicking: the screen keeps reading by itself.", "Close and reopen the app on this computer. Send the incident report to Claude to find the loop.", { n60, acts, top:hwTop(60e3, null, 8), failed }); }
   }catch(e){}
   hwFlush(); hwPoll(); }
 if(!window.__hwTimer) window.__hwTimer = setInterval(hwCheck, 15000);
@@ -75848,6 +75909,8 @@ async function hwPdf(inc){
   let y = doc.lastAutoTable.finalY + 4;
   const top = d.top || hwTop(HW_T.stormWin, x=>x.st===0 || x.st>=400, 10);
   if(top && top.length){ doc.autoTable({ startY:y, head:[["Request","Result","Times"]], body:top.map(r=>[String(r[0]), String(r[1]==="0"||r[1]===0?"no reply / timeout":r[1]), String(r[2])]), theme:"grid", styles:{ fontSize:8, cellPadding:1.2 }, headStyles:{ fillColor:[217,225,242], textColor:[28,31,26] }, margin:{ left:10, right:10 } }); y = doc.lastAutoTable.finalY + 4; }
+  if(d.failed && d.failed.length){ doc.setFontSize(9); doc.setFont(undefined,"bold"); doc.text("Failed requests (last 10 minutes)", 10, y+2); doc.setFont(undefined,"normal");   // 2026-12-10T12:00:00Z
+    doc.autoTable({ startY:y+4, head:[["Request","Result","Times"]], body:d.failed.map(r=>[String(r[0]), String(r[1]==="0"||r[1]===0?"no reply / timeout":r[1]), String(r[2])]), theme:"grid", styles:{ fontSize:8, cellPadding:1.2 }, headStyles:{ fillColor:[250,222,218], textColor:[28,31,26] }, margin:{ left:10, right:10 } }); y = doc.lastAutoTable.finalY + 4; }
   let M = null; try{ if(!hwDbBad()) M = await sweepMarkers(); }catch(e){}
   if(M){ doc.autoTable({ startY:y, head:[["Background sweep","Every","Last run","By","Last error"]], body:SWEEPS.map(s=>{ const m = M[s.k]||{}; return [s.l, s.m>=60?(s.m/60)+" h":s.m+" min", m.at?fmtDMYTime(m.at):"never", m.by||"", m.err||""]; }), theme:"grid", styles:{ fontSize:7.5, cellPadding:1 }, headStyles:{ fillColor:[217,225,242], textColor:[28,31,26] }, margin:{ left:10, right:10 } }); y = doc.lastAutoTable.finalY + 4; }
   const n10 = hwRecent(600e3), f10 = hwRecent(600e3, x=>x.st===0 || x.st>=400);
