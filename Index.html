@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-10T05:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-10T06:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -2889,6 +2889,7 @@ function NotificationBell({ user }){
     try{ const { data: u } = await sb.from("notifications_tbl").select("id").eq("employee_name",emp.employee_name).eq("is_read",false).limit(500); setUnread((u||[]).length); }catch(e){}
   },[user?.id, view, lim]);
   useEffect(()=>{ load(); },[load]);   // 2026-11-07: read at sign-in and when the bell is pressed — no checking in between
+  useEffect(()=>onAppRefresh(()=>load()),[load]);   // email build: and on ↻ Refresh
   // 2026-11-12T12:00:00Z: the "Today for you" call (login, every 4 hours, Refresh) brings the unread count too — no extra call
   useEffect(()=>{ const f = (e)=>{ const n = e && e.detail && e.detail.unread; if(n!=null && isFinite(Number(n))) setUnread(Number(n)); }; 
     window.addEventListener("flo-tfy-counts", f); return ()=>window.removeEventListener("flo-tfy-counts", f); },[]);
@@ -3044,6 +3045,22 @@ const appQuiet = ()=> document.visibilityState==="hidden" || appIdleMs() > APP_Q
   document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState==="visible"){ window.__lastAct = Date.now(); try{ window.dispatchEvent(new Event("flo-wake")); }catch(x){} } });
 })();
 // setInterval that skips while the tab is quiet; a skipped run happens once when the person is back
+// 2026-12-10T06:00:00Z EMAIL BUILD: the app works like email — data is read at sign-in and when ↻ Refresh is pressed; no timed re-reads.
+function onAppRefresh(fn){ const f = ()=>{ try{ fn(); }catch(e){} }; window.addEventListener("flo-refresh", f); return ()=>window.removeEventListener("flo-refresh", f); }
+window.__updAt = window.__updAt || Date.now();
+function appRefreshAll(){ try{ rcBust("*"); }catch(e){} window.__updAt = Date.now(); try{ window.dispatchEvent(new Event("flo-refresh")); window.dispatchEvent(new Event("flo-upd")); }catch(e){} }
+function UpdRefresh({ onRefresh, big }){
+  const [,setT] = useState(0);
+  useEffect(()=>{ const f = ()=>setT(x=>x+1); window.addEventListener("flo-upd", f); const t = setInterval(f, 60000); return ()=>{ window.removeEventListener("flo-upd", f); clearInterval(t); }; },[]);   // only redraws the stamp — reads nothing
+  const at = window.__updAt || Date.now(); const old = Date.now()-at > 2*3600e3;
+  const d = new Date(at); const hm = String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0");
+  const go = async()=>{ appRefreshAll(); if(onRefresh) await onRefresh(); };
+  return h("span",{ "data-testid":"upd-refresh", style:{ display:"inline-flex", alignItems:"center", gap:6, marginLeft:6 } },
+    h("span",{ title:old?"This screen was read more than 2 hours ago — press ↻ Refresh":"When this screen was last read from the database", style:{ display:"inline-flex", alignItems:"baseline", gap:5, background:old?"#8a5a00":"#1f2420", color:"#fff", borderRadius:7, padding:big?"3px 10px":"2px 8px" } },
+      h("span",{ style:{ fontSize:10, color:"#d6d8cf", textTransform:"uppercase", letterSpacing:".04em" } },"Updated"),
+      h("span",{ "data-testid":"upd-time", style:{ fontSize:big?19:16, fontWeight:700, letterSpacing:".02em" } }, hm)),
+    h("button",{ "data-svnolock":"1", onClick:go, title:"Read everything again from the database — your cards, bells, approvals and this screen", style:{ border:"1px solid #0f6b4f", background:"#fff", color:"#0f6b4f", fontWeight:700, borderRadius:6, padding:big?"5px 11px":"4px 9px", fontSize:big?13:12, cursor:"pointer" } },"\u21bb Refresh"));
+}
 function quietInterval(fn, ms){
   let missed = false;
   const t = setInterval(()=>{ if(appQuiet()){ missed = true; return; } try{ fn(); }catch(e){} }, ms);
@@ -3056,8 +3073,13 @@ function quietInterval(fn, ms){
 // app_session_tbl: one row per open tab. A tab says "still here" every 2 minutes; one not heard from for 5 minutes
 // does not count. A third tab can close the oldest of the two and open. Signing out frees the place at once.
 const SESS_SQL = "structure_app_sessions_2026-11-06.sql";
-const SESS_MAX = 2, SESS_BEAT_MS = 2*60*1000, SESS_STALE_MS = 5*60*1000;
-const SESS_IDLE_MS = 30*60*1000, SESS_WARN_MS = 2*60*1000;   // 2026-11-07: 30 minutes; no night sign-out (staff work in many time zones)
+// 2026-12-10T06:00:00Z EMAIL BUILD: timings come from Grid setup › Timings (kept in this browser from the last sign-in; defaults below)
+var GRID = (()=>{ const d = { sirenH:2, beatMin:30, idleMin:30 }; try{ const x = JSON.parse(localStorage.getItem("grid_timings")||"null"); if(x && typeof x==="object") Object.assign(d, x); }catch(e){} return d; })();
+const gridClamp = (v, lo, hi, dflt)=>{ const n = Number(v); return isFinite(n) && n>0 ? Math.max(lo, Math.min(hi, n)) : dflt; };
+function sirMs(){ return gridClamp(GRID.sirenH, 1, 12, 2)*3600e3; }
+async function gridLoad(){ try{ const { data, error } = await sb.from("grid_settings_tbl").select("key,val"); if(error) return; (data||[]).forEach(r=>{ if(r.key==="timings" && r.val && typeof r.val==="object"){ Object.assign(GRID, r.val); try{ localStorage.setItem("grid_timings", JSON.stringify(r.val)); }catch(e){} } }); }catch(e){} }
+const SESS_MAX = 2, SESS_BEAT_MS = gridClamp(GRID.beatMin, 5, 60, 30)*60*1000, SESS_STALE_MS = SESS_BEAT_MS + 5*60*1000;   // email build: "still here" every 30 min (was 2)
+const SESS_IDLE_MS = gridClamp(GRID.idleMin, 10, 240, 30)*60*1000, SESS_WARN_MS = 2*60*1000;   // 2026-11-07: 30 minutes; no night sign-out (staff work in many time zones)
 const sessT = (k, v)=> (window.__sessTest && window.__sessTest[k]!=null) ? window.__sessTest[k] : v;   // test hook (headless tests only)
 function sessId(){ try{ let x = sessionStorage.getItem("flo_sess_id"); if(!x){ x = "s"+Date.now().toString(36)+Math.random().toString(36).slice(2,8); sessionStorage.setItem("flo_sess_id", x); } return x; }catch(e){ return window.__sessIdMem || (window.__sessIdMem = "m"+Date.now().toString(36)); } }
 function sessDevice(){ const u = navigator.userAgent||"";
@@ -3864,6 +3886,67 @@ async function codeInsert(table, row, user){
   return r;
 }
 // ---- Admin -> Rights Grid (Super Admin only) ----
+// ===================== 2026-12-10T06:00:00Z EMAIL BUILD: ✓ Sent · ✓✓ Seen · Opened on task cards (needs structure_email_build_2026-12-10.sql) =====================
+let TASK_MARK_OK = null;   // false once the database says the columns are not there
+const taskMarkMissing = (e)=> !!e && /seen_at|opened_at|column|schema cache/i.test(e.message||"");
+async function taskMarkSeen(empName){   // at sign-in and on ↻ Refresh: the person's open cards reached their screen
+  if(!empName || TASK_MARK_OK===false) return;
+  try{ const { error } = await sb.from("task_tbl").update({ seen_at:new Date().toISOString() }).eq("assignee",empName).is("seen_at",null).in("status",["open","progress"]);
+    if(error){ if(taskMarkMissing(error)) TASK_MARK_OK = false; } else TASK_MARK_OK = true; }catch(e){} }
+async function taskMarkOpened(t){   // the person the card is for clicked into it
+  if(!t || !t.id || t.opened_at || TASK_MARK_OK===false) return;
+  try{ const now = new Date().toISOString(); const p = { opened_at:now }; if(!t.seen_at) p.seen_at = now;
+    const { error } = await sb.from("task_tbl").update(p).eq("id",t.id).is("opened_at",null);
+    if(error){ if(taskMarkMissing(error)) TASK_MARK_OK = false; } else { t.opened_at = now; if(!t.seen_at) t.seen_at = now; } }catch(e){} }
+function taskMarkHm(x){ try{ const d = new Date(x); return d.toLocaleDateString("en-GB",{ day:"2-digit", month:"2-digit" }).replace(/\//g,"-")+" "+String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0"); }catch(e){ return ""; } }
+function taskMarkInfo(t){   // null for cards the app made itself
+  if(!t || !t.created_by || t.created_by==="App" || !t.assignee || sameName(t.created_by, t.assignee)) return null;
+  if(t.opened_at) return { tone:"#0f7a5c", short:"✓✓ Opened", text:"✓ Sent "+taskMarkHm(t.created_at)+" · ✓✓ Seen by "+t.assignee+" "+taskMarkHm(t.seen_at||t.opened_at)+" · Opened "+taskMarkHm(t.opened_at) };
+  if(t.seen_at) return { tone:"#1d4f91", short:"✓✓ Seen", text:"✓ Sent "+taskMarkHm(t.created_at)+" · ✓✓ Seen by "+t.assignee+" "+taskMarkHm(t.seen_at)+" · not opened yet" };
+  return { tone:"#6b6f66", short:"✓ Sent", text:"✓ Sent "+taskMarkHm(t.created_at)+" · not seen yet — "+t.assignee+" sees it after their next ↻ Refresh or sign-in" }; }
+
+// ===================== 2026-12-10T06:00:00Z EMAIL BUILD: Grid setup › ⏱ Timings (Super Admins) =====================
+function GridSetupScreen({ user }){
+  const isSA = !!(user && user.role==="super_admin");
+  const [v,setV] = useState({ sirenH:GRID.sirenH, beatMin:GRID.beatMin, idleMin:GRID.idleMin }); const [dirty,setDirty] = useState(false);
+  const [msg,setMsg] = useState(""); const [busy,setBusy] = useState(false); const [missing,setMissing] = useState(false); const [last,setLast] = useState(null);
+  useEffect(()=>{ (async()=>{ try{ const { data, error } = await sb.from("grid_settings_tbl").select("*").eq("key","timings").maybeSingle();
+      if(error){ if(/grid_settings_tbl|does not exist|schema cache/i.test(error.message||"")) setMissing(true); return; }
+      if(data && data.val){ setV(x=>({ ...x, ...data.val })); setLast(data); } }catch(e){} })(); },[]);
+  if(!isSA) return h("div",{ style:{ padding:20 } },"Grid setup is for the Super Admins ("+saNamesTxt()+").");
+  const set = (k, x)=>{ setV(o=>({ ...o, [k]:x })); setDirty(true); setMsg(""); };
+  const save = async()=>{
+    const val = { sirenH:gridClamp(v.sirenH,1,12,2), beatMin:gridClamp(v.beatMin,5,60,30), idleMin:gridClamp(v.idleMin,10,240,30) };
+    setBusy(true); setMsg("");
+    const { error } = await sb.from("grid_settings_tbl").upsert({ key:"timings", val, updated_by:user.username, updated_at:new Date().toISOString() }, { onConflict:"key" });
+    setBusy(false);
+    if(error){ setMsg(/grid_settings_tbl|does not exist|schema cache/i.test(error.message||"") ? "✗ Not saved — run structure_email_build_2026-12-10.sql in Supabase (both companies) first, then press Save again." : "✗ Not saved: "+error.message); return; }
+    Object.assign(GRID, val); try{ localStorage.setItem("grid_timings", JSON.stringify(val)); }catch(e){}
+    try{ await logAudit("UPDATE","grid_settings_tbl","timings","Grid setup timings: sirens every "+val.sirenH+" h · still-here signal every "+val.beatMin+" min · sign-out after "+val.idleMin+" min idle", user.username); }catch(e){}
+    setV(val); setDirty(false); setLast({ updated_by:user.username, updated_at:new Date().toISOString() });
+    setMsg("✓ Saved. Each person gets the new timings at their next sign-in."); };
+  const row = (label, k, unit, lo, hi, help)=> h("tr",null,
+    h("th",{ style:{ textAlign:"left", padding:"8px 10px", background:"#f4f2ea", border:"1px solid "+colors.border, width:"34%", fontSize:13 } }, label, h("span",{ style:{ color:"#c9372c" } }," *")),
+    h("td",{ style:{ padding:"8px 10px", border:"1px solid "+colors.border } },
+      h("input",{ type:"number", min:lo, max:hi, value:v[k], onChange:e=>set(k, e.target.value), style:{ width:80, padding:"5px 7px", border:"1px solid "+colors.border, borderRadius:5, fontSize:13 } }), " ", unit,
+      h("div",{ style:{ fontSize:11.5, color:colors.muted, marginTop:3 } }, help)));
+  return h("div",{ style:{ padding:"14px 18px", maxWidth:900 } },
+    h("div",{ style:{ fontSize:18, fontWeight:700 } },"⏱ Grid setup — Timings"),
+    h("div",{ style:{ fontSize:12.5, color:colors.muted, margin:"3px 0 12px" } },"The app works like email: everything is read at sign-in and when someone presses ↻ Refresh. Nothing re-reads by itself in the day."),
+    missing ? h("div",{ style:{ background:"#fff7e0", border:"1px solid #ecc977", borderRadius:6, padding:"8px 11px", fontSize:12.5, marginBottom:10 } },"The settings table is not there yet. Run structure_email_build_2026-12-10.sql in Supabase (both companies); until then the defaults below are used.") : null,
+    h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff" } }, h("tbody",null,
+      row("Sirens", "sirenH", "hours", 1, 12, "How often a siren reads its list and sounds — the same everywhere (stage moves, overdue cards, approvals, planning, master additions). Default 2 hours."),
+      row("Still-here signal", "beatMin", "minutes", 5, 60, "How often an open tab tells the server it is still in use (keeps the two-tabs-per-login rule). Default 30 minutes."),
+      row("Sign out after no use", "idleMin", "minutes", 10, 240, "The app signs a person out (closing My Day and every screen) after this long without a click or key. Default 30 minutes."),
+      h("tr",null, h("th",{ style:{ textAlign:"left", padding:"8px 10px", background:"#f4f2ea", border:"1px solid "+colors.border, fontSize:13 } },"Night jobs"),
+        h("td",{ style:{ padding:"8px 10px", border:"1px solid "+colors.border, fontSize:12.5 } },"Once a day, carried by the first sign-in after midnight until the server job comes. See Grid setup › 🔄 Background jobs for each job and its last run.")),
+      h("tr",null, h("th",{ style:{ textAlign:"left", padding:"8px 10px", background:"#f4f2ea", border:"1px solid "+colors.border, fontSize:13 } },"Server clock check"),
+        h("td",{ style:{ padding:"8px 10px", border:"1px solid "+colors.border, fontSize:12.5 } },"At sign-in only.")))),
+    h("div",{ style:{ marginTop:12, display:"flex", gap:10, alignItems:"center" } },
+      h("button",{ "data-testid":"grid-save", disabled:!dirty || busy, onClick:save, style:{ ...btnPrimary, opacity:(!dirty||busy)?.5:1, cursor:(!dirty||busy)?"default":"pointer" } }, busy ? "Saving…" : dirty ? "Save" : "Saved ✓"),
+      msg ? h("span",{ style:{ fontSize:12.5, color:/^✗/.test(msg)?colors.danger:"#166534" } }, msg) : null,
+      last && last.updated_by ? h("span",{ style:{ fontSize:11.5, color:colors.muted } },"Last changed by "+last.updated_by+(last.updated_at?" · "+fmtDMYTime(last.updated_at):"")) : null));
+}
 function RightsGridScreen({ user }){
   const [D,setD] = useState(null); const [err,setErr] = useState(""); const [q,setQ] = useState(""); const [busy,setBusy] = useState("");
   const load = useCallback(async()=>{
@@ -4192,12 +4275,13 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
   groups.push({ label:"Attendance", tabs:[{key:"att_hub",label:"Attendance"}] });   // 2026-11-13T08:00: one button — daily report, attendance, holidays
   if(isAdmin || isHrAdmin) groups.push({ label:"HR", tabs:[{key:"hr_home",label:"HR"},{key:"task_handover",label:"Hand Over Work"},{key:"calendar",label:"Calendar"}] });   // 2026-11-29T16:00:00Z HR & Payroll and the chart are inside HR   // 178
   groups.push(setupGroup);
+  if(isSuperAdmin) groups.push({ label:"Grid setup", tabs:[{key:"grid_setup",label:"⏱ Timings"},{key:"sweeps",label:"🔄 Background jobs"},{key:"rights_grid",label:"Rights Grid"}] });   // 2026-12-10T06:00:00Z
   if(isAdmin) {
     groups.push({ label:"Admin", subgroups:[
-      { label:"Health", tabs:[{key:"sweeps",label:"🔄 Refresh data & health alarm"},...(isSuperAdmin?[{key:"siren_esc",label:"🚨 Siren escalations"}]:[])] },   // 2026-11-26T10:00:00Z · 2026-11-27T07:00:00Z
+      { label:"Health", tabs:[...(isSuperAdmin?[]:[{key:"sweeps",label:"🔄 Background jobs & health alarm"}]),...(isSuperAdmin?[{key:"siren_esc",label:"🚨 Siren escalations"}]:[])] },   // 2026-12-10T06:00:00Z: Super Admins find it in Grid setup   // 2026-11-26T10:00:00Z · 2026-11-27T07:00:00Z
       { label:"Access control", tabs:[
         {key:"users",label:"Users"},
-        ...(isSuperAdmin?[{key:"access",label:"Access"},{key:"rights_grid",label:"Rights Grid"},{key:"company_config",label:"Company configuration"}]:[]),   // 2026-12-01T10:00:00Z   // 2026-10-28T08:00:00Z / 2026-10-30T08:00:00Z
+        ...(isSuperAdmin?[{key:"access",label:"Access"},{key:"company_config",label:"Company configuration"}]:[]),   // 2026-12-10T06:00:00Z: Rights Grid → Grid setup   // 2026-12-01T10:00:00Z   // 2026-10-28T08:00:00Z / 2026-10-30T08:00:00Z
         {key:"permissions",label:"Permissions"},
         ...(isSuperAdmin?[{key:"deletion_codes",label:"Deletion Codes"}]:[]),
         {key:"authorization_codes",label:"Authorization Codes"},
@@ -4344,14 +4428,14 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
       })
     ),
     compact ? h("div",{style:{display:"flex",alignItems:"center",gap:4}},   // 2026-12-02T07:00:00Z: the help links under one Help ▾
-      onRefresh && h("button",{onClick:onRefresh,title:"Read this screen again from the database",style:{...itemStyle({key:"__refresh"}),width:"auto",padding:"4px 8px",color:"#0f6b4f",fontWeight:700}},"\u21bb Refresh"),
+      h(UpdRefresh,{ onRefresh, big:false }),   // 2026-12-10T06:00:00Z email build
       h("div",{"data-qt-help":"1",style:{position:"relative"}},
         h("button",{"data-testid":"menu-help",onClick:()=>setQtHelp(o=>!o),style:{...itemStyle({key:"__help"}),width:"auto",padding:"5px 10px",fontSize:12,fontWeight:600}},"Help ▾"),
         qtHelp && h("div",{style:{position:"absolute",right:0,top:"100%",marginTop:4,background:"#fff",border:"1px solid "+colors.border,borderRadius:8,padding:8,boxShadow:"0 4px 14px rgba(0,0,0,0.12)",zIndex:60,display:"flex",flexDirection:"column",minWidth:180}},
           [["faq","FAQ"],["user_manual","User Manual"],["tour","Tour"],["training","Training"],["report_issue","Report an issue"],["issues","Issues"],...(isSuperAdmin?[["version_history","Version History"]]:[]),["my_signature","My signature"],["change_password","Change Password"]]
             .map(([k,l])=>h("button",{key:k,onClick:()=>{ setQtHelp(false); pick(k); },style:{...itemStyle({key:k}),whiteSpace:"nowrap",color:k==="report_issue"?"#a32b1c":k==="training"?"#0f7a5c":colors.text}},l))))) :
     h("div",{style:{display:"flex",alignItems:"center",gap:6}},
-      onRefresh && h("button",{onClick:onRefresh,title:"Read this screen again from the database",style:{...itemStyle({key:"__refresh"}),width:"auto",padding:"5px 10px",color:"#0f6b4f",fontWeight:700}},"\u21bb Refresh"),   // 171
+      h(UpdRefresh,{ onRefresh, big:true }),   // 171 · 2026-12-10T06:00:00Z email build: big Updated stamp
       h("button",{onClick:()=>pick("faq"),style:{...itemStyle({key:"faq"}),width:"auto",padding:"5px 10px",color:active==="faq"?"#0f5132":colors.mutedLight}},"FAQ"),
       h("button",{onClick:()=>pick("user_manual"),style:{...itemStyle({key:"user_manual"}),width:"auto",padding:"5px 10px",color:active==="user_manual"?"#0f5132":colors.mutedLight}},"User Manual"),
       h("button",{onClick:()=>pick("tour"),style:{...itemStyle({key:"tour"}),width:"auto",padding:"5px 10px",color:active==="tour"?"#0f5132":colors.mutedLight}},"Tour"),
@@ -6016,7 +6100,7 @@ function QuoteStageTrack({ referenceNumber, customerName, current, changedAt, ch
   },[referenceNumber, loadTrail, onMoved]);
   useEffect(()=>{
     loadTrail(); recheck();
-    const stopQ = quietInterval(recheck, 5*60000);   // load build: was every minute
+    const stopQ = onAppRefresh(recheck);   // email build: on ↻ Refresh (and when the window comes back) — no timer
     const onFocus = ()=>recheck();
     const onVis = ()=>{ if(document.visibilityState==="visible") recheck(); };
     window.addEventListener("focus", onFocus); document.addEventListener("visibilitychange", onVis);
@@ -39649,6 +39733,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"10 Dec 2026", summary:"Built on 2026-12-10T06:00:00Z, on top of 2026-12-10T05:00:00Z. SQL: structure_email_build_2026-12-10.sql (both companies, structural). EMAIL BUILD — the app works like email: data is read at sign-in and when ↻ Refresh is pressed; nothing re-reads by itself in the day. (1) Big \u201cUpdated hh:mm\u201d stamp beside ↻ Refresh on every screen (amber after 2 hours); ↻ Refresh re-reads the screen, My Day, cards, bells, approvals and calendars. (2) Timed re-reads removed: My Day, my steps, task-board approvals and bells, Order Status widgets, calendars, daily report button, master additions badge, quote stage check, and the HR prompts (were every minute). (3) Background jobs: no daytime sweeps. Night jobs run once a day, carried by the first sign-in after midnight; OA scores, Purchase plan, Gantt actual dates and Calendars run when their screen opens; the meeting list at sign-in; work at its trigger unchanged. Moved from every sign-in to the night: stale steps, OA late, open PO / OA, direct invoice reminders (was 30 min), billing cards (was 10 min), purchase document reminders. (4) ✓ Sent · ✓✓ Seen · Opened on cards a person sends (Seen when the receiver signs in or presses ↻; Opened when they click into it). (5) Server clock check at sign-in only; still-here signal every 30 min (was 2); sirens read and sound every 2 hours. (6) Grid setup on the ribbon (Super Admins): ⏱ Timings (sirens, still-here signal, sign-out after no use), 🔄 Background jobs (was Admin › Health), Rights Grid (was Access control)." },
   { date:"10 Dec 2026", summary:"Built on 2026-12-10T05:00:00Z, on top of 2026-12-09T16:00:00Z. No SQL. OA ROUTE BUILD. (1) MODEL on an OA Sl No: \"✎ Set model\" / \"✎ Change model\" while the OA is in Draft, and on legacy-load Sl Nos at any time — Technical Head post, VP posts, Super Admin. A change needs a reason; a route card with no entries is remade on the new model's template, one with entries stops the change (Production Manager clears it first). Description, BOM and price untouched; kept in the audit history. (2) CUSTOM-ROUTE Sl Nos on the OA show their route (\"Route not set — the OA can't be issued\" until answered). \"Set the route\" (Technical Head / VP posts / Super Admin; changeable while the OA is in Draft): Is this a bought-out item (BOI)? → Does it need a route card? BOI with no route card = no Production BOM, no route card, bought complete through PO › + Traded Sl No (no MD concurrence, no code, no permission). Otherwise a route card: from a route template, or BUILT ON THE OA on a grid the app proposes (sections, steps, Production / QC, QC format, hold) — saved as the Sl No's route card at once; it is the starting card. (3) ROUTE CARDS: Production and QC (Production Manager / supervisor / Factory Manager / QC posts) add, edit (✎) and remove (✕) lines; a line that already has entries is removed by the QC Manager or Production Manager post after a confirm, or by anyone else with a ROUTE CARD DELETE CODE that those posts give from the card (🔑, one line, 24 hours)." },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T16:00:00Z, on top of 2026-12-09T15:30:00Z. No SQL. MODEL ON LEGACY-LOAD SL NOS (OA 260109: \"no template for this model\" because the legacy load left Model blank): on a Sl No made by the legacy load with no model, \"✎ Set model\" appears beside Model — only for the Technical Head post and Super Admins (others see who sets it). Item and size are read from the description (e.g. \"350nb-T Strainer…\" → T Strainers, 350nb), shown as combo boxes marked \"read from the description — check\", and asked for (red asterisk) when they can't be read. The Model list shows only the master's models of that item and size; none → it says to add the model in Production › Models first. Saving writes only the model (description, BOM lines and price untouched), logs it in the audit history, tells the Production Manager post, and — if the OA is already sent and the model has a route template — makes the route cards. Once set, the model is locked as on any other Sl No." },
   { date:"9 Dec 2026", summary:"Built on 2026-12-09T15:30:00Z, on top of 2026-12-09T15:00:00Z. No SQL. PRODUCTION PLAN ORDER VALUE: the OA value is used only when the usual figure (pending at the OA rate + shipped at the invoice rate) is more than 25% above the OA — a doubled order. A part-shipped foreign-currency order (250083) keeps the usual figure: ₹5.75 crore (USD 62,220 shipped at the invoice rate + USD 6,07,780 pending at the OA rate), not ₹5.70 crore at the OA rate. The ₹6.28 crore shown before 15:00 counted the shipped part twice." },
@@ -48116,6 +48201,7 @@ async function oaScoreRows(from, to){
 function oaScoreSum(rows){ const by = {}; rows.forEach(r=>{ const k = r.created_by||"?"; const o = by[k] = by[k]||{ who:k, due:0, ontime:0, late:0, open:0, dsum:0, dn:0 };
   o.due++; o[r.state]++; if(r.d!=null){ o.dsum+=r.d; o.dn++; } }); return Object.values(by).sort((a,b)=>b.due-a.due); }
 function OaScorecard(){
+  useEffect(()=>{ sweepOnOpen("oascore"); },[]);   // 2026-12-10T06:00:00Z email build
   const [wk,setWk] = useState(()=>{ const d = new Date(); d.setDate(d.getDate()-7); return oaWeekStart(toISODate(d)); });
   const [rows,setRows] = useState(null);
   const to = (()=>{ const d = new Date(wk+"T12:00:00"); d.setDate(d.getDate()+6); return toISODate(d); })();
@@ -52160,6 +52246,7 @@ function ProcReportsScreen({ user, onOpenGantt }){
           : h("tr",{key:i,onClick:r.onClick,style:{cursor:r.onClick?"pointer":"default"}},r.cells.map((c,j)=>h("td",{key:j,style:{padding:"6px 9px",borderBottom:"1px solid "+colors.border,verticalAlign:"top"}},c))))))));
 }
 function ProcGanttScreen({ user, onGoToTab, initial, onOpenCard }){
+  useEffect(()=>{ sweepOnOpen("purplan", user); setTimeout(()=>sweepOnOpen("crq", user), 4000); },[]);   // 2026-12-10T06:00:00Z email build
   const today = pgToday();
   const [plans,setPlans] = useState([]);
   const [allRows,setAllRows] = useState([]);
@@ -61587,9 +61674,9 @@ async function plsLoad(){ PLS.at = Date.now(); const out = []; const today = plT
     for(const t of (data||[]).filter(x=>sameName(x.assignee, me))) out.push({ k:"g"+t.id, t:"green", id:t.id, head:t.title, sub:"The W/O is released — tell the vendor to start, then press “Green signal given…” on the PO", days:plDays(String(t.created_at||today).slice(0,10), today) }); }catch(e){}
   PLS.rows = out; }
 async function plsTick(){ try{ if(!PLS.user) return; if(typeof hwDbBad==="function" && hwDbBad()) return;
-    if(!PLS.at || Date.now()-PLS.at > 5*60e3) await plsLoad();
+    if(!PLS.at || Date.now()-PLS.at > sirMs()) await plsLoad();   // email build: sirens read every 2 h
     if(PLS.rows.length){ const k = "plsLast|"+PLS.user.username; let last = 0; try{ last = Number(localStorage.getItem(k))||0; }catch(e){}
-      if(Date.now()-last >= 30*60e3){ try{ localStorage.setItem(k, String(Date.now())); }catch(e){} PLS.min = false; sirSound(3); } }
+      if(Date.now()-last >= sirMs()){ try{ localStorage.setItem(k, String(Date.now())); }catch(e){} PLS.min = false; sirSound(3); } }
     plsRender(); }catch(e){ console.warn("planning siren", e); } }
 function plsRender(){ try{ let el = document.getElementById("pls-panel"); if(!PLS.rows.length){ if(el) el.remove(); return; }
     if(!el){ el = document.createElement("div"); el.id = "pls-panel"; el.setAttribute("role","alert"); el.setAttribute("data-testid","pls-panel"); document.body.appendChild(el); }
@@ -65832,11 +65919,12 @@ function App() {
     if(!user || overdueGateEmployee===undefined) return;
     if(!overdueGateEmployee){ setMyDay(null); return; }
     const d = await loadMyDayData(user, overdueGateEmployee.employee_name, isFseOrTelecaller);
+    taskMarkSeen(overdueGateEmployee.employee_name);   // 2026-12-10T06:00:00Z email build: ✓✓ Seen
     setMyDay(d);
   },[user?.username, overdueGateEmployee, isFseOrTelecaller]);
   useEffect(()=>{
     loadMyDay();
-    const stopQ = quietInterval(loadMyDay, 5*60*1000);   // load build: paused in a quiet tab
+    const stopQ = onAppRefresh(loadMyDay);   // email build: at sign-in and on ↻ Refresh only
     const f = ()=>loadMyDay();
     window.addEventListener("myday:refresh", f);
     return ()=>{ stopQ(); window.removeEventListener("myday:refresh", f); };
@@ -66314,6 +66402,7 @@ function App() {
     tab==="permissions"?h(PermissionsEditor,null):
     tab==="access"?h(AccessScreen,{user}):
     tab==="rights_grid"?h(RightsGridScreen,{user}):
+    tab==="grid_setup"?h(GridSetupScreen,{user}):   // 2026-12-10T06:00:00Z
     tab==="dashboards"?h(DashboardsScreen,{user:uTab}):
     tab==="proc_gantt"?h(ProcGanttScreen,{user:uTab, onGoToTab:setTab, initial:pgNav, onOpenCard:(id,cn)=>{ setNavBack({label:"\u2190 Back to the Gantt", go:()=>{ setPgNav({contract:cn}); setTab("proc_gantt"); }}); setMyDayTaskId(id); setTab("task_board"); }}):
     tab==="proc_reports"?h(ProcReportsScreen,{user:uTab, onOpenGantt:(cn,form,edit)=>{ setNavBack({label:"\u2190 Back to the Procurement reports", go:()=>setTab("proc_reports")}); setPgNav({contract:cn, form, edit:edit?Date.now():0}); setTab("proc_gantt"); }}):   // 154
@@ -67268,10 +67357,9 @@ function StaleWatch({ user }){
     (async()=>{ try{ const k = "pbfix|"+user.username+"|"+toISODate(new Date()); let ran = false; try{ ran = !!localStorage.getItem(k); }catch(e){}   // 2026-12-05T07:00:00Z: once a day
       if(ran) return; await loadPostPeople().catch(()=>{}); const me0 = (await taskMyEmployeeName(user).catch(()=>"")) || user.employee_name || user.username;
       if(user.role==="super_admin" || postHas("technical_head", me0) || postHas("purchase_manager", me0)){ try{ localStorage.setItem(k,"1"); }catch(e){} await pbfixSweep(me0); } }catch(e){} })();
-    (async()=>{ const k = "staleSweep|"+user.username; let first = true; try{ if(sessionStorage.getItem(k)) first = false; else sessionStorage.setItem(k,"1"); }catch(e){}
-      if(first) await stepSweep(user.username);
-      if(!dead) oaSweep(); /* 2026-10-30T12:00:00Z */ if(!dead) socSweep(); /* 2026-10-31T10:00:00Z */ if(!dead) diSweep(user.username); /* 247: direct invoice approvals — reminders and overdue bells */ if(!dead) pettySweep(user.username); /* 248 */ if(!dead) accSalesSweep(user.username); /* 249 */ if(!dead) await stepLoadMine(user, true); if(!dead) billSweepOnce(user); if(first && !dead) purDocsReminderSweep(); })();   // 217   // 212: advance-PI cards, send steps
-    const stopQ = quietInterval(()=>{ stepLoadMine(user, true); }, 5*60000);   // load build: was every 2 min
+    (async()=>{   // 2026-12-10T06:00:00Z EMAIL BUILD: stale steps, OA late, open PO, direct invoice, billing cards and purchase documents moved to the night sweeps
+      if(!dead) pettySweep(user.username); /* 248: once a day, Purchase Manager post only */ if(!dead) accSalesSweep(user.username); /* 249: once a day, Accounts posts only */ if(!dead) await stepLoadMine(user, true); })();
+    const stopQ = onAppRefresh(()=>{ stepLoadMine(user, true); });   // email build: on ↻ Refresh only
     return ()=>{ dead = true; stopQ(); }; },[user && user.username]);
   return null;
 }
@@ -68174,7 +68262,7 @@ function ApprovalsTopBtn({ user }){
   try{ window.__apprUser = user; }catch(e){}   // 2026-12-04T05:00:00Z: a bell can open the Trade pop-up for the signed-in person
   const [V,setV] = useState(null); const [open,setOpen] = useState(false); const [tick,setTick] = useState(0); const box = useRef(null);
   useEffect(()=>{ let dead = false; const t = setTimeout(()=>{ apprVisible(user, tick>0).then(v=>{ if(!dead) setV(v); }).catch(()=>{}); }, tick>0 ? 0 : 6000); return ()=>{ dead = true; clearTimeout(t); }; },[tick, user && user.username]);
-  useEffect(()=>quietInterval(()=>setTick(x=>x+1), 5*60000),[]);
+  useEffect(()=>onAppRefresh(()=>setTick(x=>x+1)),[]);   // email build: on ↻ Refresh
   useEffect(()=>{ const f = (e)=>{ if(box.current && !box.current.contains(e.target)) setOpen(false); }; document.addEventListener("mousedown", f); return ()=>document.removeEventListener("mousedown", f); },[]);
   if(!V) return null;
   const isSA = user && user.role==="super_admin";
@@ -68443,7 +68531,7 @@ function BellResetBox({ me }){
 function BellBoardList({ who, me, user, dept, bosses }){
   const [L,setL] = useState(null); const [tick,setTick] = useState(0); const [fyi,setFyi] = useState(false); const [cf,setCf] = useState(null);
   useEffect(()=>{ let dead = false; bellListLoad(who).then(x=>{ if(!dead) setL(x); }); return ()=>{ dead = true; }; },[who, tick]);
-  useEffect(()=>quietInterval(()=>setTick(x=>x+1), 5*60000),[]);
+  useEffect(()=>onAppRefresh(()=>setTick(x=>x+1)),[]);   // email build: on ↻ Refresh
   const mine = !!who && sameName(who, me);
   const isSuper = !!(user && user.role==="super_admin");
   const boss = !mine && !!who && !!me && (isSuper || (!!dept && isDeptHead(user, me, dept)) || (bosses||[]).some(b=>sameName(b, me)));
@@ -68545,7 +68633,7 @@ function ApprovalsLists({ who, me, user, tasks, approversFor, regretProposed, on
   const [hid,setHid] = useState(()=>{ try{ return JSON.parse(localStorage.getItem(hidKey)||"{}")||{}; }catch(e){ return {}; } });
   const setHide = (d, v)=> setHid(o=>{ const n = { ...o, [d]:v }; if(!v) delete n[d]; try{ localStorage.setItem(hidKey, JSON.stringify(n)); }catch(e){} return n; });
   useEffect(()=>{ let dead = false; apprLoad(tick>0).then(d=>{ if(!dead) setD({ items:(d.items||[]).slice(), notSent:(d.notSent||[]).slice(), toSend:(d.toSend||[]).slice(), err:d.err||null }); }); return ()=>{ dead = true; }; },[tick, who]);
-  useEffect(()=>quietInterval(()=>setTick(x=>x+1), 5*60000),[]);   // load build: was every 2 min
+  useEffect(()=>onAppRefresh(()=>setTick(x=>x+1)),[]);   // email build: on ↻ Refresh
   const isSuperBoard = user && user.role==="super_admin" && who===me;
   const taskItems = (name)=> (tasks||[]).filter(t=>!t.parent_id && t.assignee!==name && (t.status==="approval" || (regretProposed && regretProposed(t))) && (approversFor(t)||[]).includes(name))
     .map(t=>{ const rg = regretProposed && regretProposed(t); return { key:"task"+t.id, type:rg?"regret":"task", ref:t.ref||t.title||"Card", what:t.title||"", by:t.assignee||"", since:t.sent_at||t.moved_at, days:apprDays(t.sent_at||t.moved_at), open:{ task:t.id } }; });
@@ -74878,6 +74966,26 @@ const SWEEPS = [
   { k:"house",    l:"Housekeeping — audit log kept to 7 days (tool markers, backups, address history, quote makers, 30-day deletions kept)", m:1440, run:()=>houseSweep() },   // 2026-12-09T11:00:00Z
   { k:"plan",     l:"Planning — schedule cards (Production BOM day, allot purchase owner, place PO)", m:240, heavy:true, run:(by)=>planSync(null, by) },   // 2026-12-09T05:00:00Z: every 4 hours
   { k:"stgdue",   l:"Stage cards with no due date", m:240, run:()=>{ STG_DUE_FIXED = false; return stgDueFix(); } } ];
+// 2026-12-10T06:00:00Z EMAIL BUILD: no daytime sweeps. Night sweeps run once a day — by the first sign-in after midnight (until the server job);
+// screen sweeps run when their screen is opened; the meeting list at sign-in. Work done at its trigger (stage move, PO, GRN, receipt …) is unchanged.
+SWEEPS.push(
+  { k:"stale",   l:"Stale steps check (was every sign-in)", m:1440, run:(by)=>stepSweep(by) },
+  { k:"oalate",  l:"OA late check (was every sign-in)", m:1440, run:()=>oaSweep() },
+  { k:"socpo",   l:"Open PO / OA check (was every sign-in)", m:1440, run:()=>socSweep() },
+  { k:"di",      l:"Direct invoice reminders (was every 30 min)", m:1440, run:(by)=>{ DI_SWEEP_AT = 0; return diSweep(by); } },
+  { k:"bill",    l:"Billing cards — advance PI, send invoice / PI (was every 10 min)", m:1440, run:(by,u)=>billSweep(u || { username:by }) },
+  { k:"purdocs", l:"Purchase document reminders (was every sign-in)", m:1440, run:()=>purDocsReminderSweep() });
+const SWEEP_WHEN = { oascore:"screen", purplan:"screen", crq:"screen", cal:"screen", rvw:"login" };
+function sweepWhen(s){ return SWEEP_WHEN[s.k] || "night"; }
+function sweepDayStart(){ const d = new Date(nowS()); d.setHours(0,0,0,0); return d.getTime(); }
+function sweepIsDue(s, lastAt, screen){
+  if(lastAt && lastAt > nowS()+5*60000) return true;   // a stamp in the future = written by a wrong clock: run it
+  const w = sweepWhen(s);
+  if(w==="screen") return !!screen && (!lastAt || nowS()-lastAt >= 10*60000);   // opened: at most once in 10 min for the whole company
+  if(w==="login") return !lastAt || nowS()-lastAt >= 30*60000;
+  return !lastAt || lastAt < sweepDayStart(); }
+function sweepWhenTxt(s){ const w = sweepWhen(s); return w==="screen" ? "When its screen opens" : w==="login" ? "At sign-in (30 min apart)" : "Once a night"; }
+function sweepOnOpen(k, user){ try{ setTimeout(()=>{ sweepOne(k, user || { username: window.__sessUser || "App" }, true); }, 1500); }catch(e){} }
 const sweepCn = (k)=>"__sweep:"+k+"__";
 // 2026-11-27T09:00:00Z: CLOCK GUARD — a computer whose clock is wrong stamped the sweeps hours in the future (27-11 incident: every sweep
 // "last run" 19:47–22:28 while it was 12:24), so no other browser ran them. Server time comes from app_now() (SQL), cached 30 min.
@@ -74936,9 +75044,9 @@ async function sweepClaim(k, old, by, force){
 function sweepUnguard(){ try{ const re = /^(osStaleSweep|bellPurge|billAge|calSweep|payChase|purPlanSweep|qcItpPo|qc2|step_heal|chase|crq|pgMand|poInc|ospAudit|rvw|oaScore|dreg|pga)/i;
     for(let i=localStorage.length-1;i>=0;i--){ const k = localStorage.key(i); if(k && re.test(k)) localStorage.removeItem(k); } }catch(e){}
   try{ PGA_AT = 0; }catch(e){} try{ DREG_SYNC_AT = 0; }catch(e){} try{ DREG_CARD_AT = 0; }catch(e){} try{ BELL_PURGE_RUN = false; }catch(e){} try{ CHASE_SWEEP_AT = 0; }catch(e){} }
-async function sweepOne(k, user){   // a screen that wants one sweep: still once per interval for everyone
+async function sweepOne(k, user, screen){   // a screen that wants one sweep — email build: night sweeps still once a night
   try{ const s = SWEEPS.find(x=>x.k===k); if(!s || hwDbBad()) return; await clkCheck(); const M = await sweepMarkers(); const last = M[k]; const at = last ? new Date(last.at).getTime() : 0;
-    if(at && nowS()-at < s.m*60000 && at <= nowS()+5*60000) return; /* a stamp in the future = written by a wrong clock: run it */ const by = (user && user.username) || "App"; if(await sweepClaim(k, last ? last.at : null, by)) await sweepRunOne(s, by, user); }catch(e){} }
+    if(!sweepIsDue(s, at, screen)) return; const by = (user && user.username) || "App"; if(await sweepClaim(k, last ? last.at : null, by)) await sweepRunOne(s, by, user); }catch(e){} }
 async function sweepRunOne(s, by, user, force){
   if(force) sweepUnguard();
   try{ await s.run(by, user); return ""; }
@@ -74953,17 +75061,16 @@ async function sweepTick(user){
   try{ if(hwDbBad()) return; await clkCheck();   // 2026-11-27T10:00:00Z: times are server time now, so every computer may run sweeps
     let M; try{ M = await sweepMarkers(); }catch(e){ return; }
     for(const s of SWEEPS){ const last = M[s.k]; const lastAt = last ? new Date(last.at).getTime() : 0;
-      if(lastAt && nowS()-lastAt < s.m*60000 && lastAt <= nowS()+5*60000) continue;   // a stamp in the future is treated as due
+      if(!sweepIsDue(s, lastAt, false)) continue;   // email build: night / sign-in only — screen sweeps wait for their screen
       if(hwDbBad()) break;
       if(!(await sweepClaim(s.k, last ? last.at : null, by))) continue;
       await sweepRunOne(s, by, user);
       await new Promise(r=>setTimeout(r, 4000)); } }
   finally{ SWEEP_RUNNING = false; } }
-function sweepStart(user){
+function sweepStart(user){   // 2026-12-10T06:00:00Z EMAIL BUILD: once at sign-in — the clock check, the Grid setup timings, then any night sweep not yet run today. No timers.
   setTimeout(()=>{ clkCheck().catch(()=>{}); }, 8000);
-  if(!window.__clkTimer) window.__clkTimer = setInterval(()=>{ clkCheck().catch(()=>{}); }, 30*60e3 + 5000);   // warnings come every 30 min while it stays wrong   // 2026-11-27T09:00:00Z: tell a user whose clock is wrong, soon after sign-in
-  setTimeout(()=>sweepTick(user), 30000);
-  if(!window.__sweepTimer) window.__sweepTimer = setInterval(()=>sweepTick(user), 10*60000); }
+  gridLoad().catch(()=>{});
+  setTimeout(()=>sweepTick(user), 30000); }
 
 // ---- tables with no id column: remembered, so paged reads stop sending a request that fails first
 const NOID = new Set((()=>{ try{ return JSON.parse(localStorage.getItem("noid_tbls")||"[]"); }catch(e){ return []; } })());
@@ -75099,7 +75206,7 @@ function SweepPanel({ user }){
     if(isSA){ const { data, error } = await SV_RAW_FROM("app_incident_tbl").select("*").order("id",{ ascending:false }).limit(20); setIncs(error ? false : (data||[])); } };
   useEffect(()=>{ load(); },[]);
   const go = async(s)=>{ const m = (M||{})[s.k];
-    if(m && m.at && Date.now()-new Date(m.at).getTime() < 5*60000 && !confirm(s.l+" ran "+Math.round((Date.now()-new Date(m.at).getTime())/60000)+" min ago by "+(m.by||"someone")+". Run it again?")) return;
+    if(m && m.at && Date.now()-new Date(m.at).getTime() < 30*60000 && !confirm(s.l+" ran "+Math.round((Date.now()-new Date(m.at).getTime())/60000)+" min ago by "+(m.by||"someone")+". Run it again?")) return;
     if(s.heavy && !confirm(s.l+" is heavy (about 3,000 reads). Best outside busy hours. Run now?")) return;
     setRun(r=>({ ...r, [s.k]:"running" })); await sweepClaim(s.k, m && m.at, by, true); const e = await sweepRunOne(s, by, user, true);
     setRun(r=>({ ...r, [s.k]: e ? "✗ "+e : "✓ done "+new Date().toLocaleTimeString("en-IN",{ hour:"2-digit", minute:"2-digit" }) })); load(); };
@@ -75109,16 +75216,16 @@ function SweepPanel({ user }){
   const td = { padding:"5px 8px", borderBottom:"1px solid #eef0f2", fontSize:12.5, verticalAlign:"middle" };
   return h("div",{ "data-testid":"sweeps" },
     h("div",{ style:{ display:"flex", gap:10, alignItems:"center", flexWrap:"wrap", marginBottom:6 } },
-      h("span",{ style:{ fontSize:18, fontWeight:700 } },"🔄 Refresh data — background sweeps"),
-      h("span",{ style:{ fontSize:12.5, color:colors.muted } },"Each sweep runs by itself once per interval for the whole company. Run one now when you need fresh data."),
+      h("span",{ style:{ fontSize:18, fontWeight:700 } },"🔄 Background jobs"),
+      h("span",{ style:{ fontSize:12.5, color:colors.muted } },"No sweeps in the day. Night jobs run once a day (the first sign-in after midnight carries them); screen jobs run when their screen is opened; work at its trigger happens at once. Run one here if you need it now."),
       h("span",{ style:{ flex:1 } }), h("button",{ "data-svnolock":"1", onClick:load, style:btnSmall },"↻ Refresh times"), h("button",{ onClick:all, style:{ ...btnSmall, fontWeight:700 } },"Run all now")),
     err ? h("div",{ style:{ color:colors.danger, fontSize:12.5 } }, err) : null,
     h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff", border:"1px solid "+colors.border } },
-      h("thead",null, h("tr",null, ["Sweep","Every","Last run","By","Next due","",""].map((x,i)=>h("th",{ key:i, style:{ ...td, background:"#f4f2ea", textAlign:"left", fontSize:12 } }, x)))),
-      h("tbody",null, SWEEPS.map(s=>{ const m = (M||{})[s.k] || {}; const at = m.at ? new Date(m.at).getTime() : 0; const next = at ? at + s.m*60000 : 0;
+      h("thead",null, h("tr",null, ["Job","When","Last run","By","Next","",""].map((x,i)=>h("th",{ key:i, style:{ ...td, background:"#f4f2ea", textAlign:"left", fontSize:12 } }, x)))),
+      h("tbody",null, SWEEPS.map(s=>{ const m = (M||{})[s.k] || {}; const at = m.at ? new Date(m.at).getTime() : 0; const w = sweepWhen(s); const next = w==="screen" ? 0 : w==="login" ? (at ? at + 30*60000 : 0) : (at && at >= sweepDayStart() ? sweepDayStart()+864e5 : 0);
         return h("tr",{ key:s.k }, h("td",{ style:td }, s.l, s.heavy ? h("span",{ style:{ marginLeft:6, fontSize:10.5, background:"#fff4d6", color:"#8a5a00", borderRadius:8, padding:"0 6px" } },"heavy") : null, m.err ? h("div",{ style:{ fontSize:11, color:colors.danger } },"last error: "+m.err) : null),
-          h("td",{ style:td }, s.m>=60 ? (s.m/60)+" h" : s.m+" min"), h("td",{ style:td }, at ? fmtDMYTime(m.at) : "never"), h("td",{ style:td }, m.by||""),
-          h("td",{ style:td }, !at ? "now" : next <= Date.now() ? "due" : new Date(next).toLocaleTimeString("en-IN",{ hour:"2-digit", minute:"2-digit" })),
+          h("td",{ style:td }, sweepWhenTxt(s)), h("td",{ style:td }, at ? fmtDMYTime(m.at) : "never"), h("td",{ style:td }, m.by||""),
+          h("td",{ style:td }, w==="screen" ? "on open" : !next || next <= Date.now() ? "next sign-in" : w==="night" ? "after midnight" : new Date(next).toLocaleTimeString("en-IN",{ hour:"2-digit", minute:"2-digit" })),
           h("td",{ style:td }, h("button",{ disabled:run[s.k]==="running", onClick:()=>go(s), style:btnSmall }, run[s.k]==="running" ? "Running…" : "Run")),
           h("td",{ style:{ ...td, fontSize:11.5, color:/^✗/.test(run[s.k]||"")?colors.danger:"#166534" } }, run[s.k] && run[s.k]!=="running" ? run[s.k] : "")); }))),
     isSA ? h("div",{ style:{ marginTop:16 } },
@@ -75298,14 +75405,14 @@ async function sirTick(){
     if(!SIR.user) return;
     if(sirParked()){ const el = document.getElementById("sir-panel"); if(el) el.remove(); return; }   // 2026-11-28T04:30:00Z
     if(typeof hwDbBad==="function" && hwDbBad()) return;   // never while the database is failing
-    if(!SIR.at || Date.now()-SIR.at > 5*60e3) await sirLoad();
+    if(!SIR.at || Date.now()-SIR.at > sirMs()) await sirLoad();   // email build
     const pending = SIR.stage.length + SIR.overdue.length + SIR.appr.length + (SIR.rateDue?1:0);
     if(!pending){ sirRender(); return; }
     const loud = SIR.stage.length + SIR.overdue.length + SIR.appr.length;   // 2026-11-27T07:00:00Z: the rate review shows, never sounds
     sirEscalate();
     if(!loud || sirSnoozed()){ sirRender(); return; }   // ⏰ postponed for 1 hour
     const fresh = SIR.stage.some(t=>!SIR.alerted.has(t.id)) || SIR.appr.some(i=>!SIR.alerted.has("a"+i.key));
-    const due = Date.now() - sirLast() >= sirInterval()*60e3;
+    const due = Date.now() - sirLast() >= Math.max(sirInterval()*60e3, sirMs());   // email build: every 2 h at most
     if(fresh || due){
       SIR.stage.forEach(t=>SIR.alerted.add(t.id)); SIR.appr.forEach(i=>SIR.alerted.add("a"+i.key));
       try{ localStorage.setItem(sirLastKey(), String(Date.now())); }catch(e){}
@@ -75551,10 +75658,10 @@ async function apsLoad(){
 function apsLoud(){ return APS.rows.filter(o=>!o.md && apsIv(o.days) && !((o.relUntil||0) > Date.now())); }
 async function apsTick(){
   try{ if(!APS.user) return; if(typeof hwDbBad==="function" && hwDbBad()) return;
-    if(!APS.at || Date.now()-APS.at > 5*60e3) await apsLoad();
+    if(!APS.at || Date.now()-APS.at > sirMs()) await apsLoad();   // email build
     const loud = apsLoud();
     if(loud.length){ const iv = Math.min(...loud.map(o=>apsIv(o.days))); const k = "apsLast|"+APS.user.username; let last = 0; try{ last = Number(localStorage.getItem(k))||0; }catch(e){}
-      if(Date.now()-last >= iv*60e3){ try{ localStorage.setItem(k, String(Date.now())); }catch(e){} APS.min = false; sirSound(3); } }
+      if(Date.now()-last >= Math.max(iv*60e3, sirMs())){ try{ localStorage.setItem(k, String(Date.now())); }catch(e){} APS.min = false; sirSound(3); } }
     apsRender();
   }catch(e){ console.warn("advance PO siren", e); }
 }
@@ -75966,7 +76073,7 @@ async function sfAskFix(po, pl, grn, by){
 }
 let SF_REBELL_AT = 0;
 async function sfRebellTick(user){
-  try{ if(Date.now()-SF_REBELL_AT < 10*60e3) return; SF_REBELL_AT = Date.now(); if(!(await sfIsFixer(user))) return;
+  try{ if(Date.now()-SF_REBELL_AT < sirMs()) return; SF_REBELL_AT = Date.now(); if(!(await sfIsFixer(user))) return;
     const { data: ts } = await sb.from("task_tbl").select("id,ref,title,notes,created_at").like("ref","POFILL:%").neq("status","done").limit(100);
     if(!(ts||[]).length) return; const names = sfFixerNames();
     for(const t of ts){ const g = "pofill:"+t.ref;
@@ -76135,10 +76242,10 @@ async function masTick(){
   try{ if(!MAS.user) return; if(typeof hwDbBad==="function" && hwDbBad()) return;
     sfRebellTick(MAS.user);
     await loadPostPeople(); if(!masIsMd(MAS.name)) return;
-    if(!MAS.at || Date.now()-MAS.at > 5*60e3){ MAS.at = Date.now(); if(await maColsOk()){ const rows = await masLoadAdds(30); MAS.rows = rows.filter(x=>!x.sa_ok_at); await masSyncCards(rows); } }
+    if(!MAS.at || Date.now()-MAS.at > sirMs()){ MAS.at = Date.now(); if(await maColsOk()){ const rows = await masLoadAdds(30); MAS.rows = rows.filter(x=>!x.sa_ok_at); await masSyncCards(rows); } }
     const late = MAS.rows.filter(x=>masAge(x)>=4);
     if(late.length){ const iv = Math.min(...late.map(x=>masIv(masAge(x))).filter(Boolean)); const k = "masLast|"+MAS.user.username; let last = 0; try{ last = Number(localStorage.getItem(k))||0; }catch(e){}
-      if(iv && Date.now()-last >= iv*60e3){ try{ localStorage.setItem(k, String(Date.now())); }catch(e){} MAS.min = false; masSound(); } }
+      if(iv && Date.now()-last >= Math.max(iv*60e3, sirMs())){ try{ localStorage.setItem(k, String(Date.now())); }catch(e){} MAS.min = false; masSound(); } }
     masRender();
   }catch(e){ console.warn("master additions siren", e); }
 }
@@ -76230,7 +76337,7 @@ function MasAddsTopBtn({ user }){
   useEffect(()=>{ let live = true; const rd = async()=>{ try{ await loadPostPeople(); const me = (await despMe(user).catch(()=>"")) || user?.employee_name || user?.username || "";
       const isMd = nameIn(masMdNames(), me); if(!live) return; setMd(isMd); if(!isMd || !(await maColsOk())) return;
       const rows = await masLoadAdds(60); if(live) setN(rows.filter(x=>!x.sa_ok_at).length); }catch(e){} };
-    rd(); const t = setInterval(rd, 5*60e3); return ()=>{ live = false; clearInterval(t); }; },[user && user.username]);
+    rd(); const stop = onAppRefresh(rd); return ()=>{ live = false; stop(); }; },[user && user.username]);   // email build
   if(!md) return null;
   const late = (MAS.rows||[]).some(x=>masAge(x)>=4);
   return h("button",{"data-testid":"tb-ma-adds",onClick:()=>appOpenTab("ma_adds"),title:"Master values added by people outside the Technical Head post — check each (✓ OK / Retire)",
@@ -77810,7 +77917,7 @@ function MreqStallGate({ user }){
       const live = (data||[]).filter(r=>(!r.owner_post || r.owner_post==="technical_head") && !(r.released_until && new Date(r.released_until) > new Date()));   // 2026-11-30T04:00:00Z
       setSt(live.length ? { reqs:live } : null);
     }catch(e){ setSt(null); } };
-  useEffect(()=>{ check(); const t = setInterval(check, 120000); return ()=>clearInterval(t); },[user && user.username]);
+  useEffect(()=>{ check(); const t = setInterval(check, sirMs()); return ()=>clearInterval(t); },[user && user.username]);   // email build: siren every 2 h
   const sig = st ? st.reqs.map(r=>r.id).join(",") : "";
   useEffect(()=>{ if(sig) mreqSiren(); },[sig]);
   if(!st) return null;
@@ -84044,6 +84151,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
           : h("span",{title:t.due_date?"Task due "+fmtDMY(t.due_date)+(od?" · "+over+" day"+(over===1?"":"s")+" over":""):"No task due date",style:{display:"inline-flex",gap:4,alignItems:"center"}}, dueChip(t), od ? h("span",{style:{fontSize:12,color:"#ae2e24",fontWeight:600}},over+"d over") : null),
         st!=="done" && t.start_date ? h("span",{style:TL_BADGE},"starts "+fmtDMY(t.start_date)) : null,
         hasCl ? h("span",{"data-testid":"card-checklist",title:d+" of "+n+" checklist line"+(n===1?"":"s")+" done",style:{...TL_BADGE,...(d===n?{background:"#1f845a",color:"#fff"}:{})}},"☑ "+d+"/"+n) : null,
+        (()=>{ const mk = (me && sameName(t.created_by, me)) ? taskMarkInfo(t) : null; return mk ? h("span",{"data-testid":"card-mark",title:mk.text,style:{...TL_BADGE,color:mk.tone,fontWeight:700}}, mk.short) : null; })(),   // 2026-12-10T06:00:00Z email build
         comments[t.id] ? h("span",{title:comments[t.id]+" comment"+(comments[t.id]===1?"":"s"),style:TL_BADGE},"\ud83d\udcac "+comments[t.id]) : null,
         (t.links||[]).length ? h("span",{style:TL_BADGE},"🔗 "+(t.links||[]).length) : null,
         clPast ? h("span",{title:"Last date for submission has passed: "+fmtDMY(cl),style:{...TL_BADGE,color:"#ae2e24",fontWeight:700}},"⏳") : null,
@@ -85622,6 +85730,7 @@ function TaskDetailModal({ taskId, tasks, emps, labels, me, who, today, defaultD
   useEffect(()=>{ let on = true; loadPostPeople().then(()=>{ if(on) setPostTick(t=>t+1); }).catch(()=>{}); return ()=>{ on = false; }; },[]);
   const isNew = taskId==="new";
   const saved = isNew ? null : tasks.find(t=>t.id===taskId);
+  useEffect(()=>{ if(saved && me && sameName(saved.assignee, me)) taskMarkOpened(saved); },[taskId]);   // 2026-12-10T06:00:00Z email build: Opened
   const blank = { title:"", assignee:who||"", department:(isInterDept(defaultDept)?"":(defaultDept||"")), due_date:"", status:"open", labels:[], links:[], checklists:[], parent_id:null, ref:"", customer:"", notes:"", task_type:"", also_departments:[], link_kind:"", link_ref:"",
     ...(isNew && TASK_NEW_PREFILL ? TASK_NEW_PREFILL : {}) };   // 239: started from an Order Acceptance / Quote / the Order Status board
   if(isNew && TASK_NEW_PREFILL) TASK_NEW_PREFILL = null;
@@ -86005,6 +86114,7 @@ function TaskDetailModal({ taskId, tasks, emps, labels, me, who, today, defaultD
         h("div",{style:{flex:1}},
           (!isNew && taskAppMade(saved) && saved.status!=="done") ? h("div",{"data-testid":"app-card-band",style:{background:"#e6f1fb",color:"#0c447c",borderRadius:6,padding:"5px 9px",fontSize:12,fontWeight:600,marginBottom:6}},
             "🤖 Made by the app — it closes by itself when the work is done in the app. Completing it here opens that screen.") : null,
+          (()=>{ const mk = isNew ? null : taskMarkInfo(saved); return mk ? h("div",{"data-testid":"task-marks",style:{fontSize:11.5,fontWeight:700,color:mk.tone,marginBottom:4}}, mk.text) : null; })(),   // 2026-12-10T06:00:00Z
           par ? h("div",{style:{fontSize:11,color:colors.mutedLight}},"Sub-task of ",h("a",{href:"#",onClick:e=>{e.preventDefault();onOpen(par.id);}},par.title)) : null,
           h("input",{value:d.title,disabled:!editable,placeholder:"What needs doing",onChange:e=>set({title:e.target.value}),style:{width:"100%",fontSize:16,fontWeight:700,border:"1px solid "+(isNew?colors.border:"transparent"),borderRadius:5,padding:"5px 6px"}})),
         isNew ? null : h("span",{style:{fontSize:10.5,fontWeight:700,color:"#fff",background:stObj.color,borderRadius:9,padding:"3px 9px",whiteSpace:"nowrap",marginTop:6}},stObj.label),
@@ -90934,14 +91044,14 @@ function osWaitAge(n){ return osDays(n.created_at); }
 function GwFlag({ user }){
   const [n,setN] = useState(0);
   const load = useCallback(async()=>{ try{ setN((await osMyWaiting(user)).items.length); }catch(e){} },[user && user.username]);
-  useEffect(()=>{ load(); const stopQ = quietInterval(load, 5*60000); const f = ()=>load(); window.addEventListener("flo-os-changed", f); return ()=>{ stopQ(); window.removeEventListener("flo-os-changed", f); }; },[load]);
+  useEffect(()=>{ load(); const stopQ = onAppRefresh(load); const f = ()=>load(); window.addEventListener("flo-os-changed", f); return ()=>{ stopQ(); window.removeEventListener("flo-os-changed", f); }; },[load]);
   return h("button",{"data-testid":"gw-flag",onClick:()=>{ window.__osView = "gw"; appOpenTab("order_board"); try{ window.dispatchEvent(new Event("flo-os-open")); }catch(e){} },title:"Gateways — every step from OA to payment received; press one to see what waits there and act on it",
     style:{background:"#7a2e0e",color:"#fff",border:"none",borderRadius:14,padding:"4px 10px",fontSize:11.5,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}},"🚪 Gateways"+(n?" "+n:""));
 }
 function OsFlag({ user }){
   const [W,setW] = useState({ me:"", items:[] });
   const load = useCallback(async()=>{ setW(await osMyWaiting(user)); },[user && user.username]);
-  useEffect(()=>{ load(); const stopQ = quietInterval(load, 5*60000); const f = ()=>load(); window.addEventListener("flo-os-changed", f); window.addEventListener("flo-notif-changed", f);   // load build: was every 2 min
+  useEffect(()=>{ load(); const stopQ = onAppRefresh(load); const f = ()=>load(); window.addEventListener("flo-os-changed", f); window.addEventListener("flo-notif-changed", f);   // load build: was every 2 min
     return ()=>{ stopQ(); window.removeEventListener("flo-os-changed", f); window.removeEventListener("flo-notif-changed", f); }; },[load]);
   const n = W.items.length; if(!n) return null;
   const old = W.items.some(x=>osWaitAge(x)>=1);
@@ -97268,6 +97378,7 @@ function RvwCompleteDlg({ it, kind, cfg, D, emps, me, user, onClose, onDone }){
           busy ? "Saving…" : kind==="pr" ? "Yes, release the PR and close" : kind==="own" ? "Give" : kind==="doc" ? (it.cls==="c3"||it.cls==="c2" ? "Resubmission sent ▸" : "Sent to client ▸") : "✓ Completed"))));
 }
 function OrderReviewScreen({ user }){
+  useEffect(()=>{ sweepOnOpen("rvw", user); },[]);   // 2026-12-10T06:00:00Z email build
   const [R,setR] = useState(null);          // { cfg, missing, row }
   const [D,setD] = useState(null);          // data
   const [A,setA] = useState(null);          // agenda
@@ -101326,6 +101437,7 @@ function TeamReportScreen({ user, company }){
 }
 // ---- the screen: Tasks › Calendar ----
 function CalendarScreen({ user, company }){
+  useEffect(()=>{ sweepOnOpen("cal", user); },[]);   // 2026-12-10T06:00:00Z email build
   const pal = calPal(company);
   const today = toISODate(new Date());
   const [ctx,setCtx] = useState(null);
@@ -102064,7 +102176,7 @@ function DailyReportTopBtn({ user }){
     const { data } = await sb.from("daily_post_tbl").select("posted_at").eq("employee_name",ctx.me).eq("report_date",today).maybeSingle();
     const s = { posted: data ? data.posted_at : null, late: calNowHM()>="16:00" }; setSt(s);
     if(!s.posted && s.late){ TFY_FOLD.dr_post = { title:"Daily report", count:1, tone:"amber", summary:"Post today's daily report before you leave", key:"x_dr_post", tab:"att_hub" }; } else delete TFY_FOLD.dr_post; tfyFoldTell(); }catch(e){} };
-  useEffect(()=>{ load(); const stopQ = quietInterval(load, 5*60000); const f = ()=>load(); window.addEventListener("flo-cal-changed", f); return ()=>{ stopQ(); window.removeEventListener("flo-cal-changed", f); }; },[user?.id]);
+  useEffect(()=>{ load(); const stopQ = onAppRefresh(load); const f = ()=>load(); window.addEventListener("flo-cal-changed", f); return ()=>{ stopQ(); window.removeEventListener("flo-cal-changed", f); }; },[user?.id]);
   if(!st) return null;
   const tone = st.posted ? ["#1f8a4c","#fff","📝 Posted "+calHM(st.posted)] : st.late ? ["#f2c230","#3d2e00","📝 Daily report"] : ["transparent","#fff","📝 Daily report"];
   return h("button",{"data-testid":"dr-top-btn",onClick:()=>calOpenDayReport(user, toISODate(new Date()), false),title: st.posted ? "Today's report is posted — click to see or correct it" : "Make and post today's daily report",
@@ -102130,7 +102242,7 @@ function CalTopButton({ user, company }){
     const mine = await calLoad(today, nx, [ctx.me]);
     const dept = ctx.headDepts.length ? await calLoad(today, nx, ctx.visible) : null;
     setSt({ ctx, today, nx, mine:mine.items, dept: dept ? dept.items : null }); }catch(e){} };
-  useEffect(()=>{ load(); const stopQ = quietInterval(load, 10*60000); const f = ()=>load(); window.addEventListener("flo-cal-changed", f); return ()=>{ stopQ(); window.removeEventListener("flo-cal-changed", f); }; },[user?.id]);
+  useEffect(()=>{ load(); const stopQ = onAppRefresh(load); const f = ()=>load(); window.addEventListener("flo-cal-changed", f); return ()=>{ stopQ(); window.removeEventListener("flo-cal-changed", f); }; },[user?.id]);
   useEffect(()=>{ const f = (e)=> setRep(e.detail||null); window.addEventListener("flo-day-report", f); return ()=> window.removeEventListener("flo-day-report", f); },[]);
   useEffect(()=>{ if(!open) return; const f = (e)=>{ if(ref.current && !ref.current.contains(e.target)) setOpen(false); }; document.addEventListener("mousedown", f); return ()=> document.removeEventListener("mousedown", f); },[open]);
   // the gateway
@@ -102142,7 +102254,7 @@ function CalTopButton({ user, company }){
           if(count>0 && !dead){ await attModeLoad(); calOpenDayReport(user, prev, !attTrial()); return; } } }   // 2026-11-13T08:00: trial — can be put off
       if(calNowHM()>=CAL_DR_TIME){ const k = "dayrep|"+user.username+"|"+today; let shown = false; try{ shown = !!localStorage.getItem(k); }catch(e){}
         if(!shown){ const s = await calReportSent(ctx.me, today); if(!s && !dead){ try{ localStorage.setItem(k,"1"); }catch(e){} calOpenDayReport(user, today, false); } } } }catch(e){} };
-    const t0 = setTimeout(()=>check(true), 20000);   /* after the login pop-ups */ const stopQ = quietInterval(()=>check(false), 3*60000);   // load build: was every minute
+    const t0 = setTimeout(()=>check(true), 20000);   /* after the login pop-ups */ const msDr = (()=>{ const [hh,mm] = CAL_DR_TIME.split(":").map(Number); const t = new Date(); t.setHours(hh, mm||0, 30, 0); return t.getTime()-Date.now(); })(); const t1 = msDr>0 ? setTimeout(()=>check(false), msDr) : null; const stopQ = ()=>{ if(t1) clearTimeout(t1); };   /* email build: one check at the day-report time, no 3-minute polling */   // load build: was every minute
     return ()=>{ dead = true; clearTimeout(t0); stopQ(); }; },[user?.id]);
   const its = !st ? [] : (scope==="dept" && st.dept ? st.dept : st.mine).filter(it=>it.kind!=="done");
   const todayN = !st ? 0 : st.mine.filter(it=>it.date===st.today && it.kind!=="done" && it.kind!=="holiday" && it.kind!=="moved").length;
@@ -105248,7 +105360,7 @@ async function diCardsClose(di, by, what){
 let DI_SWEEP_AT = 0;
 async function diSweep(by){
   if(Date.now()-DI_SWEEP_AT < 5*60000) return; DI_SWEEP_AT = Date.now();
-  try{ if(!window.__diTimer) window.__diTimer = quietInterval(()=>diSweep("App"), 30*60000); }catch(e){}
+  /* email build: no 30-minute timer — night sweep and the Direct Invoices screen */
   try{
     const { data, error } = await sb.from("direct_invoice_tbl").select("id,di_no,contract_number,customer_name,status,sent_at,sent_by,reminded_at,last_alert_at,superadmin_told_at,created_by").eq("status","Waiting");
     if(error || !(data||[]).length) return;
@@ -119295,7 +119407,7 @@ function Hr2MyTime({ user, ctx }){ const e = ctx.meE; const [week,setWeek] = use
 // ---------------- APP-LEVEL PROMPTS: first-login IN · OUT strip · checker's first task · holiday circular · KPI reviews ----------------
 function Hr2Hosts({ user, onGo }){
   const [ctx,setCtx] = useState(null); const [tick,setTick] = useState(0);
-  useEffect(()=>{ let on = true; (async()=>{ try{ await loadPostPeople(); const c = await calCtx(user); if(on) setCtx(c); }catch(e){} })(); const iv = setInterval(()=>setTick(x=>x+1), 60000); const f = ()=>setTick(x=>x+1); window.addEventListener("hr2-checked", f); return ()=>{ on = false; clearInterval(iv); window.removeEventListener("hr2-checked", f); }; },[user?.id]);
+  useEffect(()=>{ let on = true; (async()=>{ try{ await loadPostPeople(); const c = await calCtx(user); if(on) setCtx(c); }catch(e){} })(); const iv = onAppRefresh(()=>setTick(x=>x+1)); /* 2026-12-10T06:00:00Z email build: was every minute — four reads a minute for everyone */ const f = ()=>setTick(x=>x+1); window.addEventListener("hr2-checked", f); return ()=>{ on = false; iv(); window.removeEventListener("hr2-checked", f); }; },[user?.id]);
   if(!ctx) return null;
   return h(React.Fragment,{key:String(ctx.me||"")}, h(Hr2InGate,{ user, ctx, onGo, tick }), h(Hr2CheckGate,{ user, ctx, onGo, tick }), h(Hr2HolGate,{ user, ctx, onGo, tick }), h(Hr2KpiGate,{ user, ctx, onGo, tick }));
 }
