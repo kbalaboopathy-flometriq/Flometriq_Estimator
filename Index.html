@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T01:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T05:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -1693,6 +1693,12 @@ const NUMERIC_COLS = new Set(["rate","cost","sf","sales_price","qty_required","c
    relevant for the item, set once under Master Data — not a per-line tick
    box); everything else is filled via the popup form. */
 function normalizeItemName(s){ return (s||"").replace(/\s+/g," ").trim().toLowerCase(); }
+// 2026-12-15T02:00:00Z HYDROCYCLONE: item names compared without spaces, hyphens, dots or case — "Hydro Cyclone Filter",
+// "Hydro-cyclone filter" and "Hydrocyclone Filter" are one item. Used to find a datasheet template and to refuse a re-spelt new item.
+function itemKey(s){ return String(s||"").toLowerCase().replace(/[^a-z0-9]/g,""); }
+// the Item master's own spelling of a name, if it is already there in another spelling ("" when it is new)
+async function itemSameAs(name){ const k = itemKey(name); if(!k) return "";
+  try{ const rows = await fetchAll("item_tbl","item"); const hit = (rows||[]).find(r=>itemKey(r.item)===k); return hit ? String(hit.item) : ""; }catch(e){ return ""; } }
 
 // Casting vs Fabricated classifier for a model, per Flometriq's naming convention.
 // Checked in order — first match wins. Item-based rules (always Fabricated regardless
@@ -1746,7 +1752,8 @@ async function loadDatasheetMaster(item){
   const target = normalizeItemName(item);
   const { data, error } = await sb.from("datasheet_master_fields").select("*");
   if(error || !data) return null;
-  const rows = data.filter(r=>normalizeItemName(r.item)===target).sort((a,b)=>(a.field_order||0)-(b.field_order||0));
+  const tk = itemKey(item);   // 2026-12-15T02:00:00Z HYDROCYCLONE: spaces / hyphens no longer hide a template
+  const rows = data.filter(r=>normalizeItemName(r.item)===target || itemKey(r.item)===tk).sort((a,b)=>(a.field_order||0)-(b.field_order||0));
   if(rows.length===0) return null;
   const secMap = new Map();
   rows.forEach(row=>{
@@ -1759,7 +1766,7 @@ async function loadDatasheetMaster(item){
     });
   });
   const sections = Array.from(secMap.values()).sort((a,b)=>a.no-b.no);
-  return { item, docTitle: "Technical Data Sheet — "+item, sections };
+  return { item, masterItem: rows[0].item, docTitle: "Technical Data Sheet — "+item, sections };   // 2026-12-15T03:00:00Z: masterItem = the name the template is stored under
 }
 function matchDatasheetBomLine(field, lines, used){
   const idx = lines.findIndex((l,i)=>!used.has(i) && (field.match||[]).some(kw=>(l.component||"").toLowerCase().includes(kw)));
@@ -4074,13 +4081,15 @@ function DriveMsg({ tone, children }){ const c = tone==="bad" ? ["#fdecea","#a33
   return h("div",{ style:{ background:c[0], color:c[1], borderRadius:6, padding:"7px 10px", fontSize:12.5, margin:"6px 0", lineHeight:1.5 } }, children); }
 
 // ---------- open a file: preview inside the app (counts towards the limits) ----------
-function DriveViewer({ item, url, onClose }){
+function DriveViewer({ item, url, onClose, onFolder }){
   const [S,setS] = useState({ st:"loading" }); const [code,setCode] = useState(""); const blobRef = useRef(null);
   useEffect(()=>()=>{ if(blobRef.current){ try{ URL.revokeObjectURL(blobRef.current); }catch(e){} } },[]);
   const go = useCallback(async(withCode)=>{
     setS({ st:"loading" });
     let it = item;
-    if(!it && url){ const r = await driveCall("resolve", { url }); if(!r.ok){ setS({ st:"err", why:r.why }); return; } if(!r.item){ setS({ st:"err", why:"This file can't be found in the Drive — it may have been moved or renamed. Call a Super Admin ("+saNamesTxt()+") to find it for you." }); return; } it = r.item; }
+    if(!it && url){ const st0 = await driveStatus(); if(!st0 || !st0.connected){ setS({ st:"err", why:"The app can't reach the Drive just now ("+driveOffWhy(st0)+"). Tell a Super Admin ("+saNamesTxt()+").", ext:url }); return; }   // 2026-12-15T05:00:00Z
+      const r = await driveCall("resolve", { url }); if(!r.ok){ setS({ st:"err", why:r.why, ext:url }); return; }
+      if(r.item && r.item.folder && onFolder){ onFolder(r.item); return; }   /* 2026-12-15T05:00:00Z: a folder link opens the Drive window at that folder */ if(!r.item){ setS({ st:"err", why:"This file can't be found in the Drive — it may have been moved or renamed. Call a Super Admin ("+saNamesTxt()+") to find it for you." }); return; } it = r.item; }
     const r = await driveCall("open", { id:it.id, code:withCode||"" });
     if(!r.ok){ setS({ st:r.blocked||withCode ? "blocked" : "err", why:r.why, it }); return; }
     // 2026-12-10T10:00:00Z drive fix: the Drive's address makes the browser download the file, so fetch it and show it from here
@@ -4101,7 +4110,7 @@ function DriveViewer({ item, url, onClose }){
         S.st==="ok" ? h("button",{ onClick:()=>{ try{ const w = window.open(S.src,"_blank"); if(w) w.focus(); }catch(e){} }, style:btnSmall },"🖨 Print / ↗ New tab") : null,
         h("button",{ onClick:onClose, style:btnSecondary },"Close")),
       S.st==="loading" ? h("div",{ style:{ padding:30, color:colors.muted } },"Opening from the Drive…") :
-      S.st==="err" ? h(DriveMsg,{ tone:"bad" }, S.why) :
+      S.st==="err" ? h("div",null, h(DriveMsg,{ tone:"bad" }, S.why), S.ext && window.__sessRole==="super_admin" ? h("a",{ href:S.ext, target:"_blank", rel:"noopener noreferrer", "data-drive-native":"1", style:{ fontSize:12 } },"↗ Super Admin: open it on the Drive website instead") : null) :
       S.st==="blocked" ? h("div",null, h(DriveMsg,{ tone:"bad" }, "🔒 ", S.why, h("br"), "The Super Admins have been told. To open this now, ask "+saNamesTxt()+" for a Drive unblock code (it works for 2 hours)."),
         h("div",{ style:{ display:"flex", gap:8, marginTop:8 } }, h("input",{ value:code, onChange:e=>setCode(e.target.value.toUpperCase()), placeholder:"Drive unblock code", style:{ ...inputStyle, width:200 } }),
           h("button",{ onClick:()=>go(code), disabled:!code.trim(), style:btnPrimary },"Open"))) :
@@ -4113,16 +4122,64 @@ let DRIVE_VIEW_SET = null;
 // any Drive link anywhere in the app (old pasted links included) opens inside the app — the Drive password is not needed
 if(!window.__driveLinkWired){ window.__driveLinkWired = true; document.addEventListener("click", e=>{ try{
   if(e.ctrlKey || e.metaKey || e.shiftKey) return; const a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
-  if(a && driveIsMsLink(a.href) && DRIVE.st && DRIVE.st.connected && DRIVE_VIEW_SET){ e.preventDefault(); e.stopPropagation(); driveOpenItem(null, a.href); } }catch(x){} }, true); }
+  if(a && !a.closest("[data-drive-native]") && !IS_LEVAFLOW_SITE && driveIsMsLink(a.href) && DRIVE_VIEW_SET && window.__sessUser){ e.preventDefault(); e.stopPropagation(); driveOpenItem(null, a.href); } }catch(x){} }, true); }
 function driveOpenItem(item, url){ if(DRIVE_VIEW_SET) DRIVE_VIEW_SET({ item, url }); }
-function DriveViewerHost(){ const [v,setV] = useState(null); useEffect(()=>{ DRIVE_VIEW_SET = setV; driveStatus().catch(()=>{}); return ()=>{ DRIVE_VIEW_SET = null; }; },[]);
+function DriveViewerHost(){ const [v,setV] = useState(null); const [fo,setFo] = useState(null); useEffect(()=>{ DRIVE_VIEW_SET = setV; driveStatus().catch(()=>{}); return ()=>{ DRIVE_VIEW_SET = null; }; },[]);
   // 2026-12-10T10:30:00Z: drawn on the page itself — inside the sticky top bar a full-screen window was squeezed into the bar
-  if(!v) return null; const el = h(DriveViewer,{ item:v.item, url:v.url, onClose:()=>setV(null) });
+  // 2026-12-15T05:00:00Z: a folder link opens the Drive window at that folder; a file opened from it shows on top
+  const me = { username:window.__sessUser||"", role:window.__sessRole||"" };
+  const el = h(React.Fragment,null,
+    fo ? h(DriveWindow,{ key:fo.id, user:me, mode:"browse", startId:fo.id, onClose:()=>setFo(null) }) : null,
+    v ? h(DriveViewer,{ item:v.item, url:v.url, onClose:()=>setV(null), onFolder:f=>{ setV(null); setFo(f); } }) : null,
+    h(DrivePickHost,null), h(DrivePasteSiren,null));
   try{ return ReactDOM.createPortal(el, document.body); }catch(e){ return el; } }
+// ---- 2026-12-15T05:00:00Z: beside every Drive-link box — 📁 Pick from Drive · 💾 Save a file to Drive; the app fills in the link ----
+const DRIVE_LINK_PH_RE = /paste (the )?links?|drive link|link to |https:\/\//i;
+function drivePickTarget(el){ try{ if(!el || el.tagName!=="INPUT" || (el.type && !/^(text|url|search)$/i.test(el.type)) || el.readOnly || el.disabled) return false;
+  if(el.closest("[data-drive-native]")) return false; if(el.getAttribute("data-drive-link")==="1") return true;
+  return DRIVE_LINK_PH_RE.test(el.getAttribute("placeholder")||""); }catch(e){ return false; } }
+function driveFillInput(el, url){ try{ const many = /links\b/i.test(el.getAttribute("placeholder")||""); const cur = String(el.value||"").trim();
+  const v = many && cur ? cur+", "+url : url; const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+  set.call(el, v); el.dispatchEvent(new Event("input", { bubbles:true })); el.dispatchEvent(new Event("change", { bubbles:true })); try{ el.focus(); }catch(e){} }catch(e){} }
+function DrivePickHost(){
+  const [tg,setTg] = useState(null); const [pos,setPos] = useState(null); const [win,setWin] = useState(null); const [msg,setMsg] = useState(""); const fileRef = useRef(null); const hideT = useRef(null);
+  useEffect(()=>{ if(IS_LEVAFLOW_SITE) return;
+    const place = (el)=>{ const r = el.getBoundingClientRect(); setPos({ left:Math.max(4, Math.min(r.left, window.innerWidth-330)), top:r.bottom+3 }); };
+    const fin = (e)=>{ const el = e.target; if(!drivePickTarget(el) || !window.__sessUser) return; clearTimeout(hideT.current);
+      driveStatus().then(st=>{ if(!driveOn(st)) return; setTg(el); setMsg(""); place(el); }); };
+    const fout = (e)=>{ if(!drivePickTarget(e.target)) return; clearTimeout(hideT.current); hideT.current = setTimeout(()=>{ setTg(t=> t===e.target ? null : t); }, 250); };
+    document.addEventListener("focusin", fin, true); document.addEventListener("focusout", fout, true);
+    return ()=>{ document.removeEventListener("focusin", fin, true); document.removeEventListener("focusout", fout, true); }; },[]);
+  const me = { username:window.__sessUser||"", role:window.__sessRole||"" };
+  const done = (it, how)=>{ const el = win && win.el; setWin(null); if(!el || !it || !it.webUrl){ return; } driveFillInput(el, it.webUrl); setTg(el); setMsg("✓ "+how+": "+it.name+" — the link is filled in."); };
+  const keep = (e)=>{ e.preventDefault(); clearTimeout(hideT.current); };   // keep the box focused while the chip is pressed
+  return h(React.Fragment,null,
+    tg && pos && !win ? h("div",{ "data-drive-native":"1", "data-testid":"drive-pick-chip", onMouseDown:keep,
+        style:{ position:"fixed", left:pos.left, top:pos.top, zIndex:1750, display:"flex", gap:6, alignItems:"center", background:"#fff", border:"1px solid #1f5c40", borderRadius:8, padding:"4px 6px", boxShadow:"0 4px 14px rgba(0,0,0,.18)", fontSize:12 } },
+      h("button",{ type:"button", "data-testid":"drive-pick-btn", onMouseDown:keep, onClick:()=>setWin({ el:tg, mode:"pick" }), style:{ ...btnSmall, borderColor:"#1f5c40", color:"#1f5c40", fontWeight:700 } },"📁 Pick from Drive"),
+      h("button",{ type:"button", "data-testid":"drive-save-btn", onMouseDown:keep, onClick:()=>{ try{ fileRef.current.click(); }catch(e){} }, style:{ ...btnSmall, borderColor:"#1f5c40", color:"#1f5c40", fontWeight:700 } },"💾 Save a file to Drive"),
+      h("input",{ ref:fileRef, type:"file", style:{ display:"none" }, onChange:e=>{ const f = e.target.files && e.target.files[0]; e.target.value = ""; if(f) setWin({ el:tg, mode:"save", file:f }); } }),
+      msg ? h("span",{ style:{ color:"#0f6b4f" } }, msg) : h("span",{ style:{ color:colors.muted } },"or paste a link as before")) : null,
+    win && win.mode==="pick" ? h(DriveWindow,{ user:me, mode:"pick", onClose:()=>setWin(null), onPicked:it=>done(it,"Picked") }) : null,
+    win && win.mode==="save" ? h(DriveWindow,{ user:me, mode:"save", saveFile:win.file, saveName:win.file.name, onClose:()=>setWin(null), onSaved:it=>done(it,"Saved") }) : null);
+}
+// ---- 2026-12-15T05:00:00Z: the paste box stays until the MD decides — from 30 Dec 2026 a daily reminder to the Super Admins ----
+const DRIVE_PASTE_SIREN_FROM = "2026-12-30";
+function DrivePasteSiren(){
+  const [show,setShow] = useState(false);
+  useEffect(()=>{ const t = setTimeout(()=>{ try{ if(IS_LEVAFLOW_SITE || window.__sessRole!=="super_admin") return; const today = new Date(Date.now()+330*60e3).toISOString().slice(0,10);
+    if(today < DRIVE_PASTE_SIREN_FROM) return; if(localStorage.getItem("drv_paste_siren")===today) return; setShow(true); }catch(e){} }, 4000); return ()=>clearTimeout(t); },[]);
+  if(!show) return null;
+  const close = ()=>{ try{ localStorage.setItem("drv_paste_siren", new Date(Date.now()+330*60e3).toISOString().slice(0,10)); }catch(e){} setShow(false); };
+  return h("div",{ style:driveModalBg }, h("div",{ "data-testid":"drive-paste-siren", style:{ ...driveBox(560), border:"3px solid #c9372c" } },
+    h("div",{ style:{ fontSize:20, fontWeight:800, color:"#c9372c", marginBottom:6 } },"🔔 Time to remove the paste-a-link boxes"),
+    h("div",{ style:{ fontSize:13.5, lineHeight:1.55, marginBottom:12 } },"Since 15 Dec every Drive-link box has 📁 Pick from Drive and 💾 Save a file to Drive, and every Drive link opens inside the app. The old “paste a link” box was kept until today, as decided. Ask Claude to remove it (keep it only for the Super Admins and the Technical Head as the old way), then deploy that build."),
+    h("button",{ onClick:close, style:{ ...btnPrimary, background:"#c9372c" } },"Seen — remind me tomorrow")));
+}
 
 // ---------- the Drive window (Windows-style) ----------
 // mode: "browse" (the Drive tab) · "save" (save a file/blob into the chosen folder) · "folder" (pick a folder)
-function DriveWindow({ user, startPath, mode, saveFile, saveName, onSaved, onPicked, onClose, embedded }){
+function DriveWindow({ user, startPath, startId, mode, saveFile, saveName, onSaved, onPicked, onClose, embedded }){
   const sa = user?.role==="super_admin";
   const [st,setSt] = useState(null);
   const [cur,setCur] = useState(null);          // { folder, items }
@@ -4151,13 +4208,13 @@ function DriveWindow({ user, startPath, mode, saveFile, saveName, onSaved, onPic
   useEffect(()=>{ (async()=>{ const s = await driveStatus(true); setSt(s);
     if(!s.ok || !s.connected){ say("bad", driveOffWhy(s)); return; }
     const r = await driveCall("list", { path:"" }); if(r.ok) setTree(t=>({ ...t, __root:r.items.filter(x=>x.folder), [r.folder.id]:r.items.filter(x=>x.folder) }));
-    load({ path:startPath||"" }); })(); },[]);   // eslint-disable-line
+    load(startId ? { id:startId } : { path:startPath||"" }); })(); },[]);   // eslint-disable-line
   const crumbs = useMemo(()=>{ if(!cur || !cur.folder.parentId) return []; const p = [cur.folder.path, cur.folder.name].filter(Boolean).join("/"); return p ? p.split("/") : []; },[cur]);
   const goCrumb = (i)=> load({ path:crumbs.slice(0,i+1).join("/") }, true);
   const goUp = ()=>{ if(!cur || !cur.folder.parentId || !crumbs.length) return; load({ path:crumbs.slice(0,-1).join("/") }, true); };
   const goBack = ()=>{ if(!hist.length) return; const p = hist[hist.length-1]; setHist(hh=>hh.slice(0,-1)); load({ id:p.id }); };
   const refresh = ()=> cur && load({ id:cur.folder.id });
-  const openIt = (it)=>{ if(it.folder) load({ id:it.id }, true); else driveOpenItem(it); };
+  const openIt = (it)=>{ if(it.folder) load({ id:it.id }, true); else if(mode==="pick" && onPicked) onPicked(it); else driveOpenItem(it); };
   const newFolder = async()=>{ if(!cur) return; const n = prompt("Name of the new folder:"); if(n===null) return; if(!driveCleanName(n)){ alert("Give the folder a name."); return; }
     setBusy("Making the folder…"); const r = await driveCall("mkdir", { parentId:cur.folder.id, name:n }); setBusy(""); if(!r.ok){ say("bad", r.why); return; } say("ok","✓ Folder made: "+r.item.name); refresh(); };
   const rename = async(it)=>{ const n = prompt("New name for "+it.name+":", it.name); if(n===null || n===it.name) return;
@@ -4182,7 +4239,7 @@ function DriveWindow({ user, startPath, mode, saveFile, saveName, onSaved, onPic
   const onDrop = (e, folder)=>{ e.preventDefault(); e.stopPropagation(); setDragOver(false);
     const drag = e.dataTransfer.getData("text/drive-item");
     if(drag){ try{ const it = JSON.parse(drag); const to = folder || null; if(to && to.id!==it.id && to.id!==it.parentId) doMove(it, to.id); }catch(x){} return; }
-    if(e.dataTransfer.files && e.dataTransfer.files.length && mode!=="folder") uploadFiles(Array.from(e.dataTransfer.files)); };
+    if(e.dataTransfer.files && e.dataTransfer.files.length && mode!=="folder" && mode!=="pick") uploadFiles(Array.from(e.dataTransfer.files)); };
   const TreeNode = ({ f, depth })=>{ const isOpen = !!open[f.id], kids = tree[f.id];
     return h("div",null,
       h("div",{ onClick:()=>load({ id:f.id }, true), onDragOver:e=>e.preventDefault(), onDrop:e=>onDrop(e, f),
@@ -4196,7 +4253,7 @@ function DriveWindow({ user, startPath, mode, saveFile, saveName, onSaved, onPic
   const th = { textAlign:"left", fontSize:11, color:colors.muted, padding:"5px 8px", borderBottom:"1px solid "+colors.border, position:"sticky", top:0, background:"#fafaf6" };
   const body = h("div",{ style:{ display:"flex", flexDirection:"column", height:embedded?"calc(80vh / var(--uiz,1))":"80vh", minHeight:420 }, onClick:()=>setMenu(null) },
     h("div",{ style:{ display:"flex", alignItems:"center", gap:6, marginBottom:6, flexWrap:"wrap" } },
-      h("b",{ style:{ fontSize:15, marginRight:6 } }, mode==="save" ? "💾 Save to Drive" : mode==="folder" ? "📁 Pick a folder" : "📁 Drive"),
+      h("b",{ style:{ fontSize:15, marginRight:6 } }, mode==="save" ? "💾 Save to Drive" : mode==="folder" ? "📁 Pick a folder" : mode==="pick" ? "📁 Pick a file or folder" : "📁 Drive"),
       h("button",{ onClick:goBack, disabled:!hist.length, title:"Back", style:btnSmall },"←"),
       h("button",{ onClick:goUp, disabled:!crumbs.length, title:"Up one folder", style:btnSmall },"↑"),
       h("button",{ onClick:refresh, title:"Read the folder again", style:btnSmall },"↻"),
@@ -4233,6 +4290,11 @@ function DriveWindow({ user, startPath, mode, saveFile, saveName, onSaved, onPic
       h("span",{ style:{ fontSize:12.5 } },"File name ", h("span",{ style:{ color:"#c9372c" } },"*")),
       h("input",{ value:name, onChange:e=>setName(e.target.value), style:{ ...inputStyle, flex:1 } }),
       h("button",{ onClick:saveHere, disabled:!!busy || !cur, style:btnPrimary },"Save here")) : null,
+    mode==="pick" ? (()=>{ const sItem = rows.find(x=>x.id===sel && !x.folder) || null;   // 2026-12-15T05:00:00Z
+      return h("div",{ style:{ display:"flex", gap:8, alignItems:"center", justifyContent:"flex-end", marginTop:8 } },
+        h("span",{ style:{ fontSize:12, color:colors.muted, flex:1 } },"Click a file and press Use this file — or go into a folder and press Use this folder. Double-click a file to pick it."),
+        h("button",{ "data-testid":"drive-pick-folder", onClick:()=>cur && onPicked && onPicked(cur.folder), disabled:!cur, style:btnSecondary },"Use this folder"),
+        h("button",{ "data-testid":"drive-pick-file", onClick:()=>sItem && onPicked && onPicked(sItem), disabled:!sItem, style:btnPrimary },"Use this file")); })() : null,
     mode==="folder" ? h("div",{ style:{ display:"flex", gap:8, justifyContent:"flex-end", marginTop:8 } },
       h("button",{ onClick:()=>cur && onPicked && onPicked(cur.folder), disabled:!cur, style:btnPrimary },"Use this folder")) : null,
     menu ? h("div",{ style:{ position:"fixed", left:menu.x, top:menu.y, background:"#fff", border:"1px solid "+colors.border, borderRadius:6, boxShadow:"0 4px 16px rgba(0,0,0,0.18)", zIndex:1900, minWidth:170, padding:4 }, onClick:e=>e.stopPropagation() },
@@ -7843,6 +7905,7 @@ function MasterEditorInner({ tableKey, user }) {
     }
     if(tableKey==="doc_category_tbl"){ const { data:allC } = await sb.from("doc_category_tbl").select("id,value,number_prefix"); const e2 = docCatPrefixFix(payload, allC||[], null); if(e2){ alert(e2); return; } }   // 2026-11-08
     if(tableKey==="bom"){ const e3 = await bomMasterErr([payload]); if(e3){ alert(e3); return; } }   // 2026-12-01T03:00:00Z
+    if(tableKey==="item_tbl"){ const same = await itemSameAs(payload.item); if(same){ alert("“"+String(payload.item||"").trim()+"” is already in the Item master as “"+same+"”. Nothing was added — use “"+same+"”."); return; } }   // 2026-12-15T02:00:00Z HYDROCYCLONE
     const { data, error:err } = await sb.from(tableKey).insert(payload).select().single();
     if(err) { alert("Add failed: "+err.message); return; }
     if(data && data.id!==undefined) setFreshIds(prev=>new Set(prev).add(data.id));
@@ -8065,6 +8128,7 @@ function MasterEditorInner({ tableKey, user }) {
     } finally { setGenericSavingAll(false); }
   };
   const addCascadeValue = async(col, cascadeDef, value)=>{
+    if(cascadeDef.from==="item_tbl"){ const same = await itemSameAs(value); if(same){ alert("“"+value+"” is already in the Item master as “"+same+"”. Pick “"+same+"” from the list."); return false; } }   // 2026-12-15T02:00:00Z HYDROCYCLONE
     try{
       const { error } = await sb.from(cascadeDef.from).insert({[cascadeDef.field]: value});
       if(error){ alert("Couldn't add \""+value+"\": "+error.message); return false; }
@@ -9982,8 +10046,8 @@ function PriceListMaster({ user }){
       // template / MOC rule can be set up for each item.
       setBusy("Updating the Item, Size and Model masters…");
       const [itemRows,sizeRows,modelRows] = await Promise.all([fetchAll("item_tbl","item"), fetchAll("size_tbl","size"), fetchAll("model_tbl","model")]);
-      const haveItem = new Set(itemRows.map(r=>normalizeItemName(r.item)));
-      const newItems = []; todo.forEach(o=>{ const k=normalizeItemName(o.rec.item); if(!haveItem.has(k)){ haveItem.add(k); newItems.push(o.rec.item); } });
+      const haveItem = new Set(itemRows.map(r=>itemKey(r.item)));   // 2026-12-15T02:00:00Z HYDROCYCLONE: loose match — no re-spelt duplicates
+      const newItems = []; todo.forEach(o=>{ const k=itemKey(o.rec.item); if(!haveItem.has(k)){ haveItem.add(k); newItems.push(o.rec.item); } });
       if(newItems.length){ const { error } = await sb.from("item_tbl").insert(newItems.map(item=>({ item }))); if(error) throw error; }
       const sk = v=>String(v||"").replace(/\s+/g,"").toUpperCase();
       const haveSize = new Set(sizeRows.map(r=>sk(r.size)));
@@ -11710,6 +11774,7 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
   const saveNewCatalogItem = async()=>{
     const item=(addItemF.item||"").trim(), size=(addItemF.size||"").trim(), model=(addItemF.model||"").trim();
     if(!item || !size || !model){ alert("Item, size and model are all needed."); return; }
+    { const same = await itemSameAs(item); if(same && same!==item){ alert("“"+item+"” is already in the Item master as “"+same+"”.\n\nPick “"+same+"” from the Item list — a second spelling of the same item would hide its datasheet and BOMs."); return; } }   // 2026-12-15T02:00:00Z HYDROCYCLONE
     const exists = modelCatalog.some(r=>String(r.item).trim().toLowerCase()===item.toLowerCase()
       && String(r.size).trim().toLowerCase()===size.toLowerCase() && String(r.model).trim().toLowerCase()===model.toLowerCase());
     if(exists){ alert("That item, size and model is already in the catalog."); return; }
@@ -13826,7 +13891,7 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
         const res = await verifyAndConsumeGatedPin("datasheet_option_add", optionCode, user?.username||"unknown", "datasheet_master_fields", itemName+":"+field.key, "Added \""+value+"\" to \""+field.label+"\"");
         if(!res.ok){ setOptionAddMsg(res.message); setOptionAddBusy(false); return; }
       }
-      const { data:row } = await sb.from("datasheet_master_fields").select("id,options").eq("item",itemName).eq("field_key",field.key).maybeSingle();
+      const { data:row } = await sb.from("datasheet_master_fields").select("id,options").eq("item",(template && template.masterItem) || itemName).eq("field_key",field.key).maybeSingle();   // 2026-12-15T03:00:00Z
       if(!row){ setOptionAddMsg("Couldn't find this field's master row."); setOptionAddBusy(false); return; }
       const newOptions = [...(row.options?row.options.split("|"):[]), value].join("|");
       const { error:err } = await sb.from("datasheet_master_fields").update({options:newOptions}).eq("id",row.id);
@@ -14117,15 +14182,19 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
     // offline); the row is still saved on this datasheet either way.
     try{
       const section = template.sections.find(s=>s.no===sectionNo);
+      // 2026-12-15T03:00:00Z: a field of the same name already in this section is not added again (it was: "Body" 32 times on Y strainers)
+      const lk = (x)=> String(x||"").toLowerCase().replace(/&/g,"and").replace(/[^a-z0-9]/g,"");
+      if(section && section.fields.some(f=>lk(f.label)===lk(label))) throw { skip:true };
       const existingKeys = new Set((template.sections.flatMap(s=>s.fields)).map(f=>f.key));
       let key = slugKey(label);
       if(existingKeys.has(key)) key = key+"-"+Date.now().toString(36).slice(-4);
+      const masterItem = template.masterItem || (await itemSameAs(itemName)) || itemName;   // 2026-12-15T03:00:00Z: the Item master's own spelling
       await sb.from("datasheet_master_fields").upsert({
-        item: itemName, section_no: sectionNo, section_title: section?section.title:("Section "+sectionNo),
+        item: masterItem, section_no: sectionNo, section_title: section?section.title:("Section "+sectionNo),
         section_is_bom: section?!!section.bomSection:false, field_key: key, field_label: label,
         field_type: "text", field_order: (section?section.fields.length:0)+1, default_value: value
       },{onConflict:"item,field_key"});
-    } catch(e){ console.error("Couldn't add field to Datasheet Master",e); }
+    } catch(e){ if(!(e && e.skip)) console.error("Couldn't add field to Datasheet Master",e); }
 
     // Auto-save just this new row — narrow scope by design: persists this
     // line (and any earlier extra rows added the same way) so it survives a
@@ -14918,6 +14987,7 @@ function DatasheetMasterEditor({ onGoToTab, user }){
   const isAdmin = user?.role==="admin"||user?.role==="super_admin";
   const [itemMasterList,setItemMasterList] = useState([]); // [{item, hsn_code}] from item_tbl
   const [itemsWithMaster,setItemsWithMaster] = useState(new Set());
+  const [dsOrphans,setDsOrphans] = useState([]);   // 2026-12-15T02:00:00Z HYDROCYCLONE: templates whose item is not in the Item master
   const [selectedItem,setSelectedItem] = useState("");
   const [fields,setFields] = useState([]);
   const [loading,setLoading] = useState(false);
@@ -14976,7 +15046,8 @@ function DatasheetMasterEditor({ onGoToTab, user }){
       sb.from("datasheet_master_fields").select("item"),
     ]);
     setItemMasterList(masterItems||[]);
-    setItemsWithMaster(new Set((dsRows||[]).map(r=>normalizeItemName(r.item))));
+    setItemsWithMaster(new Set((dsRows||[]).map(r=>itemKey(r.item))));   // 2026-12-15T02:00:00Z HYDROCYCLONE: loose match
+    setDsOrphans(Array.from(new Set((dsRows||[]).map(r=>String(r.item||"")))).filter(n=>n && !(masterItems||[]).some(i=>itemKey(i.item)===itemKey(n))));
     const counts = new Map();
     (dsRows||[]).forEach(r=>counts.set(r.item, (counts.get(r.item)||0)+1));
     setMastersSummary(Array.from(counts.entries()).map(([item,count])=>({item,count})).sort((a,b)=>a.item.localeCompare(b.item)));
@@ -15071,8 +15142,8 @@ function DatasheetMasterEditor({ onGoToTab, user }){
   };
 
   const matchedMasterItem = useMemo(()=>{
-    const norm = normalizeItemName(previewItem);
-    return itemMasterList.find(i=>normalizeItemName(i.item)===norm) || null;
+    const norm = itemKey(previewItem);   // 2026-12-15T02:00:00Z HYDROCYCLONE: a re-spelt name snaps to the master's own spelling
+    return itemMasterList.find(i=>itemKey(i.item)===norm) || null;
   },[previewItem, itemMasterList]);
 
   // We standardize on plural item names ("Y strainers", not "Y Strainer").
@@ -15090,6 +15161,7 @@ function DatasheetMasterEditor({ onGoToTab, user }){
   const addItemToMaster = async()=>{
     const name = previewItem.trim();
     if(!name) return;
+    { const same = await itemSameAs(name); if(same){ alert("“"+name+"” is already in the Item master as “"+same+"”. Use that one — the template will be saved under it."); setPreviewItem(same); return; } }   // 2026-12-15T02:00:00Z
     setAddingItem(true);
     try {
       await sb.from("item_tbl").insert({ item:name, hsn_code: newItemHsn.trim()||null });
@@ -15166,11 +15238,15 @@ function DatasheetMasterEditor({ onGoToTab, user }){
           )
     ),
 
+    dsOrphans.length ? h("div",{"data-testid":"ds-orphans",style:{background:"#fff4d6",border:"1px solid #e0b84a",borderRadius:6,padding:"8px 12px",fontSize:12.5,marginBottom:12}},   // 2026-12-15T02:00:00Z HYDROCYCLONE
+      h("b",null,"⚠ Datasheet templates with no item in the Item master: "), dsOrphans.join(", "),
+      h("div",{style:{color:colors.muted,marginTop:3}},"No quote can open these. Add the item to the Item master (Setup › Items), or upload the template again under an existing item and delete this one.")) : null,
     // Preview before committing
     previewRows && h("div",{style:{border:"1px solid "+colors.accent,borderRadius:8,padding:16,marginBottom:20,background:"#fffdf6"}},
       h("div",{style:{display:"flex",gap:10,alignItems:"center",marginBottom:8,flexWrap:"wrap"}},
         h("label",{style:{fontSize:12,color:colors.muted}},"Item name:"),
-        h("input",{value:previewItem,onChange:e=>setPreviewItem(e.target.value),style:{...inputStyle,width:220}}),
+        h("input",{value:previewItem,list:"dsm-item-list",placeholder:"Pick the item…",onChange:e=>setPreviewItem(e.target.value),style:{...inputStyle,width:220}}),   // 2026-12-15T02:00:00Z: pick from the Item master
+        h("datalist",{id:"dsm-item-list"}, itemMasterList.map(it=>h("option",{key:it.item,value:it.item}))),
         h("span",{style:{fontSize:11,color:colors.mutedLight}},previewRows.length+" fields parsed — review and fix anything before saving"),
         h("div",{style:{flex:1}}),
         h("button",{onClick:()=>{setPreviewRows(null);setPreviewItem("");},style:btnSecondary},"Discard"),
@@ -15212,7 +15288,7 @@ function DatasheetMasterEditor({ onGoToTab, user }){
       h("label",{style:{fontSize:12,color:colors.muted}},"Manage item:"),
       h("select",{value:selectedItem,onChange:e=>setSelectedItem(e.target.value),style:{...inputStyle,width:240}},
         h("option",{value:""},"— select —"),
-        itemMasterList.map(it=>h("option",{key:it.item,value:it.item},it.item+(itemsWithMaster.has(normalizeItemName(it.item))?" ✓":" (no datasheet yet)")))
+        itemMasterList.map(it=>h("option",{key:it.item,value:it.item},it.item+(itemsWithMaster.has(itemKey(it.item))?" ✓":" (no datasheet yet)")))
       ),
       h("span",{style:{fontSize:11,color:colors.mutedLight}},"Don't see your item? Add it in the Items master first —"),
       h("button",{onClick:()=>onGoToTab&&onGoToTab("item_tbl"),style:btnSecondary},"Go to Items master")
@@ -76066,6 +76142,7 @@ const SWEEPS = [
   { k:"poinc",    l:"PO incoming inspection", m:240, run:(by)=>poIncSweep(by) },
   { k:"ospaudit", l:"Order stage audit", m:240, run:(by,u)=>ospAuditDaily(u) },
   { k:"pgmand",   l:"Mandatory documents", m:240, run:(by)=>pgMandSweep(by) },
+  { k:"idp",      l:"Daily incidents PDF (yesterday's, into the Drive › App health)", m:1440, run:(by)=>idpNightly(by) },   // 2026-12-15T04:00:00Z
   { k:"cal",      l:"Calendars", m:240, run:()=>calSweep() },
   { k:"stepheal", l:"Step heal", m:240, run:(by)=>stepHealSweep(by) },
   { k:"rvw",      l:"Order Processing Review (the day's meeting)", m:30, run:(by)=>rvwDailySweep(by) },
@@ -76387,7 +76464,7 @@ function IncidentTopBtn({ user }){
       style:{ background:n?"#c9372c":"none", border:"1px solid "+(n?"#c9372c":"#3a3f33"), color:"#fff", padding:"6px 12px", fontSize:12, fontWeight:n?700:400, cursor:"pointer", borderRadius:6 } }, "🚨 Incidents"+(n?" · "+n:"")),
     open ? h(OsModal,{ title:"App health incidents", onClose:()=>setOpen(false), width:1050 }, h(IncidentPanel,{ user })) : null); }
 function IncidentPanel({ user }){
-  const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [note,setNote] = useState({}); const [done,setDone] = useState({}); const [busy,setBusy] = useState(0); const [all,setAll] = useState(false);
+  const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [note,setNote] = useState({}); const [done,setDone] = useState({}); const [busy,setBusy] = useState(0); const [all,setAll] = useState(false); const [daily,setDaily] = useState(false);
   const me = (user && (user.employee_name||user.username)) || ""; const watch = hwIsWatch(); const W = hwWatchers();
   const load = async()=>{ setErr(""); try{ const { data, error } = await SV_RAW_FROM("app_incident_tbl").select("*").order("id",{ ascending:false }).limit(all?200:40); if(error) throw error; setRows(data||[]); }
     catch(e){ setRows([]); setErr(/app_incident_tbl/.test(String(e.message||e)) ? "Incident history needs "+LOAD_SQL+" (both companies)." : String(e.message||e)); } };
@@ -76415,12 +76492,14 @@ function IncidentPanel({ user }){
       try{ window.dispatchEvent(new CustomEvent("flo-incident")); }catch(e){} }
     catch(e){ setBulkMsg("✗ "+(e.message||e)); } finally{ setBulkBusy(false); } };
   const td = { padding:"6px 8px", borderTop:"1px solid "+colors.border, fontSize:12.5, verticalAlign:"top" };
+  if(daily) return h("div",null, h("button",{ "data-svnolock":"1", onClick:()=>setDaily(false), style:{ ...btnSmall, marginBottom:8 } }, "← Back to incidents"), h(IdpFolder));   // 2026-12-15T04:00:00Z
   if(!rows) return h("div",{ style:{ color:colors.muted } }, "Loading…");
   return h("div",{ "data-testid":"inc-panel" },
     h("div",{ style:{ fontSize:12.5, color:colors.muted, marginBottom:8 } }, "The pop-up goes only to ", h("b",null, W.length ? W.join(" and ") : "the Super Admins and App support (the Incident watch post has nobody yet — run "+INC_SQL+")"),
       ". Red rows have not been seen by them yet. Mark an incident seen only after writing what was done."),
     err ? h("div",{ style:{ color:colors.danger, fontSize:12.5, marginBottom:8 } }, err) : null,
     h("div",{ style:{ display:"flex", gap:10, alignItems:"center", marginBottom:8 } }, h("button",{ onClick:load, style:btnSmall },"Refresh"),
+      h("button",{ "data-svnolock":"1", "data-testid":"idp-open", onClick:()=>setDaily(true), style:{ ...btnSmall, fontWeight:700 } }, "📁 Daily PDFs"),
       h("label",{ style:{ fontSize:12.5 } }, h("input",{ type:"checkbox", checked:all, onChange:e=>setAll(e.target.checked) }), " Show older too (last 200)")),
     watch ? h("div",{ "data-testid":"inc-bulk", style:{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap", marginBottom:8, padding:"7px 10px", background:"#f7f9fc", border:"1px solid "+colors.border, borderRadius:6, color:colors.text } },
       h("span",{ style:{ fontSize:12.5, fontWeight:600 } }, "All recovered incidents:"),
@@ -76445,6 +76524,143 @@ function IncidentPanel({ user }){
             h("button",{ "data-svnolock":"1", onClick:()=>hwPdf({ ...x, todo:d.todo||"" }).catch(e=>alert(e.message||e)), style:btnSmall }, "👁 PDF"),
             done[x.id] ? h("div",{ style:{ fontSize:11.5, marginTop:3, color:/^✓/.test(done[x.id])?"#0f6b4f":colors.danger } }, done[x.id]) : null)); }),
         !rows.length ? h("tr",null, h("td",{ colSpan:6, style:{ ...td, color:colors.muted } }, "No incidents.")) : null))));
+}
+// ===================== 2026-12-15T04:00:00Z: DAILY INCIDENTS PDF =====================
+// One PDF per day (India time) with every incident of that day: page 1 a short summary with repeats folded and an honest label
+// on each line — SERVER (several people hit at once: act), HEAVY SCREEN (the app read too much: send to Claude), CONNECTION
+// (others were saving work at the same time: that person's PC or internet), UNCLEAR (nobody else was working) — then the detail of
+// the heavy screens, one "Seen by" box for the day, and a last page "For Claude" with the raw lines. Made for any day from
+// Incidents › 📁 Daily PDFs; the night job saves yesterday's PDF in the Drive (App health folder) once. No cards.
+const IDP_KEY = "inc_daily_pdf";
+const IDP_LBL = { server:"SERVER", heavy:"HEAVY SCREEN", conn:"CONNECTION", unclear:"UNCLEAR" };
+const IDP_COL = { server:[250,215,210], heavy:[255,236,200], conn:[214,240,226], unclear:[236,236,236] };
+const idpTxt = (s)=> String(s==null?"":s).replace(/[“”]/g,'"').replace(/[‘’]/g,"'").replace(/…/g,"...").replace(/[–—]/g,"-").replace(/→/g,"->").replace(/·/g,"-").replace(/[^\x00-\xFF]/g,"");
+function idpToday(){ return new Date(Date.now()+330*60e3).toISOString().slice(0,10); }
+function idpAddDays(day, n){ const d = new Date(day+"T00:00:00Z"); d.setUTCDate(d.getUTCDate()+n); return d.toISOString().slice(0,10); }
+function idpRange(day){ const s = new Date(day+"T00:00:00+05:30"); return [s.toISOString(), new Date(s.getTime()+86400e3).toISOString()]; }
+const idpHM = (iso)=> iso ? new Date(new Date(iso).getTime()+330*60e3).toISOString().slice(11,16) : "";
+async function idpSaved(){ try{ const { data } = await sb.from("grid_settings_tbl").select("val").eq("key",IDP_KEY).maybeSingle(); return (data && data.val) || {}; }catch(e){ return {}; } }
+async function idpMark(day, info, by){ try{ const cur = await idpSaved(); const val = { ...cur, [day]:info };
+  const keys = Object.keys(val).sort(); keys.slice(0, Math.max(0, keys.length-400)).forEach(k=>delete val[k]);   // a little over a year of marks
+  await sb.from("grid_settings_tbl").upsert({ key:IDP_KEY, val, updated_by:by||"App", updated_at:new Date().toISOString() }, { onConflict:"key" }); }catch(e){} }
+// the day's incidents, each with its label
+async function idpData(day){
+  const [a,b] = idpRange(day);
+  const { data, error } = await SV_RAW_FROM("app_incident_tbl").select("*").gte("raised_at",a).lt("raised_at",b).order("raised_at",{ ascending:true }).limit(2000);
+  if(error) throw error; const rows = data||[];
+  // who saved work that day (to tell "their connection" from "the server") — from a little before the day to a little after
+  let aud = []; try{ for(let from=0; from<40000; from+=1000){ const { data: au } = await sb.from("audit_log").select("performed_by,performed_at").gte("performed_at", new Date(new Date(a).getTime()-3600e3).toISOString()).lt("performed_at", new Date(new Date(b).getTime()+6*3600e3).toISOString()).order("performed_at",{ ascending:true }).range(from, from+999); aud = aud.concat(au||[]); if(!au || au.length<1000) break; } }catch(e){}
+  const nm = (x)=> String(x||"").toLowerCase().replace(/[^a-z0-9]/g,"");
+  const isDb = (k)=> /^(db|login)$/.test(String(k||""));
+  rows.forEach(r=>{
+    const k = String(r.kind||"");
+    if(!isDb(k)){ r._lbl = /heavy|loop|storm/.test(k) ? "heavy" : "unclear"; return; }
+    const t0 = new Date(r.raised_at).getTime(), t1 = r.recovered_at ? new Date(r.recovered_at).getTime() : t0+15*60e3;
+    const lo = t0-2*60e3, hi = Math.max(t1, t0+5*60e3); const me = nm(r.raised_by);
+    const others = new Set(aud.filter(x=>{ const t = new Date(x.performed_at).getTime(); return t>=lo && t<=hi && (!me || nm(x.performed_by)!==me) && !/^app$/i.test(String(x.performed_by||"")); }).map(x=>nm(x.performed_by)));
+    const alsoHit = new Set(rows.filter(y=>y!==r && isDb(y.kind) && nm(y.raised_by)!==me && Math.abs(new Date(y.raised_at).getTime()-t0) < 10*60e3).map(y=>nm(y.raised_by)));
+    r._others = others.size; r._alsoHit = alsoHit.size;
+    r._lbl = alsoHit.size>=1 && others.size<2 ? "server" : (others.size>=1 ? "conn" : "unclear");
+  });
+  // fold repeats: same person, same kind, same label, same screen
+  const groups = []; const gi = new Map();
+  rows.forEach(r=>{ const d = r.details||{}; const key = [nm(r.raised_by), r.kind, r._lbl, d.screen||""].join("|");
+    let g = gi.get(key); if(!g){ g = { key, rows:[], by:r.raised_by||"", kind:r.kind, lbl:r._lbl, screen:d.screen||"", title:r.title||"" }; gi.set(key,g); groups.push(g); }
+    g.rows.push(r); });
+  groups.forEach(g=>{ g.first = g.rows[0].raised_at; g.last = g.rows[g.rows.length-1].raised_at;
+    g.open = g.rows.some(r=>!r.recovered_at);
+    g.maxMin = Math.max(0, ...g.rows.filter(r=>r.recovered_at).map(r=>Math.round((new Date(r.recovered_at)-new Date(r.raised_at))/60000))); });
+  const order = { server:0, heavy:1, unclear:2, conn:3 };
+  groups.sort((x,y)=>(order[x.lbl]-order[y.lbl]) || String(x.first).localeCompare(String(y.first)));
+  const count = { server:0, heavy:0, conn:0, unclear:0 }; rows.forEach(r=>count[r._lbl]++);
+  return { day, rows, groups, count };
+}
+function idpWhat(g){
+  if(g.lbl==="server") return "Several people were hit at the same time. Check Supabase is Healthy; restart the project if not.";
+  if(g.lbl==="heavy") return "The screen read too much. Send this PDF to Claude - that screen will be made lighter.";
+  if(g.lbl==="conn") return "Others were saving work at the same time - this person's PC or internet. Nothing to do on the server.";
+  return "Nobody else was working then, so it can't be told apart. Act only if it repeats.";
+}
+async function idpDoc(D){
+  const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit:"mm", format:"a4" }); const W = doc.internal.pageSize.getWidth();
+  let co = null; try{ co = await pdfCompanyFor(null); drawPdfLetterhead(doc, W, co, { logoW:34, logoH:17 }); }catch(e){}
+  doc.setFontSize(13); doc.setFont(undefined,"bold"); doc.text("APP HEALTH - DAILY INCIDENTS", W/2, 32, { align:"center" });
+  doc.setFontSize(10); doc.setFont(undefined,"normal"); doc.text(fmtDMY(D.day)+" (India time)  -  "+D.rows.length+" incident"+(D.rows.length===1?"":"s"), W/2, 38, { align:"center" });
+  doc.autoTable({ startY:42, theme:"grid", styles:{ fontSize:9, cellPadding:1.8, halign:"center" }, margin:{ left:10, right:10 },
+    head:[["SERVER - act","HEAVY SCREEN - send to Claude","CONNECTION - their PC / internet","UNCLEAR"]], headStyles:{ fillColor:[72,84,96], textColor:255, fontSize:8 },
+    body:[[String(D.count.server), String(D.count.heavy), String(D.count.conn), String(D.count.unclear)]],
+    didParseCell:(c)=>{ if(c.section==="body"){ const k = ["server","heavy","conn","unclear"][c.column.index]; c.cell.styles.fillColor = IDP_COL[k]; c.cell.styles.fontStyle = "bold"; c.cell.styles.fontSize = 12; } } });
+  let y = doc.lastAutoTable.finalY + 4;
+  if(!D.rows.length){ doc.setFontSize(11); doc.text("No incidents on this day.", 10, y+6); y += 12; }
+  else {
+    doc.autoTable({ startY:y, theme:"grid", margin:{ left:10, right:10 }, styles:{ fontSize:8, cellPadding:1.3, valign:"top" },
+      head:[["Time","Person","Screen","What happened","Times","Longest","Label","What to do"]], headStyles:{ fillColor:[217,225,242], textColor:20, fontSize:8 },
+      columnStyles:{ 0:{ cellWidth:17 }, 1:{ cellWidth:21 }, 2:{ cellWidth:21 }, 3:{ cellWidth:33 }, 4:{ cellWidth:11, halign:"center" }, 5:{ cellWidth:15 }, 6:{ cellWidth:24, fontSize:7.5 }, 7:{ cellWidth:48 } },
+      body:D.groups.map(g=>[ idpHM(g.first)+(g.rows.length>1?" - "+idpHM(g.last):""), idpTxt(g.by||"-"), idpTxt(g.screen||"-"), idpTxt(g.title), String(g.rows.length),
+        g.open ? "still open" : (g.maxMin>=60 ? Math.floor(g.maxMin/60)+" h "+(g.maxMin%60)+" min" : g.maxMin+" min"), IDP_LBL[g.lbl], idpWhat(g) ]),
+      didParseCell:(c)=>{ if(c.section==="body" && c.column.index===6){ const g = D.groups[c.row.index]; c.cell.styles.fillColor = IDP_COL[g.lbl]; c.cell.styles.fontStyle = "bold"; } } });
+    y = doc.lastAutoTable.finalY + 4;
+    const heavy = D.rows.filter(r=>r._lbl==="heavy");
+    if(heavy.length){ if(y > 240){ doc.addPage(); y = 15; }
+      doc.setFontSize(10); doc.setFont(undefined,"bold"); doc.text("Heavy screens - what was read most", 10, y+2); doc.setFont(undefined,"normal");
+      doc.autoTable({ startY:y+4, theme:"grid", margin:{ left:10, right:10 }, styles:{ fontSize:7.5, cellPadding:1.1 }, headStyles:{ fillColor:[255,236,200], textColor:20 },
+        head:[["Time","Person","Screen","Requests / min","Most read (request : result : times)"]],
+        columnStyles:{ 0:{ cellWidth:14 }, 1:{ cellWidth:22 }, 2:{ cellWidth:24 }, 3:{ cellWidth:18, halign:"center" } },
+        body:heavy.map(r=>{ const d = r.details||{}; return [ idpHM(r.raised_at), idpTxt(r.raised_by||"-"), idpTxt(d.screen||"-"), String(d.n60||""), idpTxt((d.top||[]).slice(0,6).map(t=>t[0]+" : "+t[1]+" : "+t[2]).join("\n")) ]; }) });
+      y = doc.lastAutoTable.finalY + 4; }
+  }
+  if(y > 255){ doc.addPage(); y = 15; }
+  doc.autoTable({ startY:y+2, head:[["Seen by (Super Admin / Incident watch) - whole day","Date","Remarks"]], body:[["","",""]], theme:"grid", styles:{ fontSize:8, minCellHeight:10 }, headStyles:{ fillColor:[217,225,242], textColor:20 }, margin:{ left:10, right:10 } });
+  // last page — for Claude: one line per incident, exact
+  doc.addPage(); doc.setFontSize(10); doc.setFont(undefined,"bold"); doc.text("For Claude - raw incident lines ("+D.day+")", 10, 12); doc.setFont(undefined,"normal");
+  doc.autoTable({ startY:15, theme:"plain", margin:{ left:8, right:8 }, styles:{ fontSize:6.5, cellPadding:0.6, font:"courier" },
+    head:[["id","raised (UTC)","recovered (UTC)","kind","label","by","screen","n60","others","top"]],
+    body:D.rows.map(r=>{ const d = r.details||{}; return [ String(r.id), String(r.raised_at||"").slice(0,19), String(r.recovered_at||"").slice(0,19), String(r.kind||""), r._lbl, idpTxt(r.raised_by||""), idpTxt(d.screen||""), String(d.n60||""), r._others==null?"":String(r._others)+"/"+String(r._alsoHit||0), idpTxt((d.top||[]).slice(0,8).map(t=>t[0]+"|"+t[1]+"|"+t[2]).join(" ; ")) ]; }) });
+  return doc;
+}
+async function idpShow(day){ const D = await idpData(day); const doc = await idpDoc(D); pdfShow(doc, "Incidents_"+day+".pdf"); return D; }
+// save one day's PDF in the Drive › App health (Flometriq's Drive; a site with no Drive keeps it in the app only)
+async function idpToDrive(day, by){
+  try{ const st = await driveStatus(true);
+    if(!st || !st.connected) return { ok:false, why:"The Drive is not connected on this site — the PDF stays in Incidents › Daily PDFs." };
+    const D = await idpData(day); const doc = await idpDoc(D);
+    const company = String(st.root_path||"").replace(/\/SALES\/Clients\/?$/i,"");
+    const top = await driveCall("list", { path:company }); if(!top.ok) return top;
+    const name = "Incidents "+day+".pdf"; const file = new File([doc.output("blob")], name, { type:"application/pdf" });
+    const r = await driveUpload(file, { folderId:top.folder.id, path:"App health", name, note:"Daily incidents "+day });
+    if(!r.ok) return r; const it = r.item || {};
+    await idpMark(day, { id:it.id||null, name:it.name||name, webUrl:it.webUrl||"", at:new Date().toISOString(), n:D.rows.length }, by);
+    return { ok:true, item:it, n:D.rows.length };
+  }catch(e){ return { ok:false, why:String(e && e.message || e) }; } }
+// night job: yesterday's PDF into the Drive, once
+async function idpNightly(by){
+  const day = idpAddDays(idpToday(), -1); const saved = await idpSaved(); if(saved[day] && saved[day].id) return;
+  const r = await idpToDrive(day, by); if(!r.ok) await idpMark(day, { error:r.why||"not saved", at:new Date().toISOString() }, by);
+}
+function IdpFolder(){
+  const [saved,setSaved] = useState(null); const [busy,setBusy] = useState(""); const [msg,setMsg] = useState({});
+  const days = Array.from({ length:30 }, (_,i)=>idpAddDays(idpToday(), -i));
+  const [cnt,setCnt] = useState({});
+  const load = async()=>{ setSaved(await idpSaved());
+    try{ const [a] = idpRange(days[days.length-1]); const { data } = await SV_RAW_FROM("app_incident_tbl").select("raised_at").gte("raised_at",a).limit(5000);
+      const c = {}; (data||[]).forEach(r=>{ const d = new Date(new Date(r.raised_at).getTime()+330*60e3).toISOString().slice(0,10); c[d] = (c[d]||0)+1; }); setCnt(c); }catch(e){} };
+  useEffect(()=>{ load(); },[]);
+  const td = { padding:"5px 8px", borderTop:"1px solid "+colors.border, fontSize:12.5 };
+  if(!saved) return h("div",{ style:{ color:colors.muted } }, "Loading…");
+  return h("div",{ "data-testid":"idp-folder" },
+    h("div",{ style:{ fontSize:12.5, color:colors.muted, marginBottom:8 } }, "One PDF per day: a summary with an honest label on each line, then the detail. Yesterday's is saved in the Drive (App health) by the night job. Send the PDFs to Claude for the weekly fixes."),
+    h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff", border:"1px solid "+colors.border } },
+      h("thead",null, h("tr",null, ["Day","Incidents","In the Drive",""].map((x,i)=>h("th",{ key:i, style:{ ...td, background:"#f4f2ea", textAlign:"left", fontSize:12 } }, x)))),
+      h("tbody",null, days.map(d=>{ const s = saved[d] || null;
+        return h("tr",{ key:d, "data-testid":"idp-row" },
+          h("td",{ style:{ ...td, whiteSpace:"nowrap" } }, fmtDMY(d)+(d===idpToday()?" (today, so far)":"")),
+          h("td",{ style:td }, String(cnt[d]||0)),
+          h("td",{ style:td }, s && s.id ? h("a",{ href:"#", onClick:(e)=>{ e.preventDefault(); try{ driveOpenItem({ id:s.id, name:s.name, webUrl:s.webUrl }, s.webUrl); }catch(x){ if(s.webUrl) window.open(s.webUrl,"_blank"); } } }, "📄 "+(s.name||"Open")) : s && s.error ? h("span",{ style:{ color:colors.muted, fontSize:11.5 } }, "not saved — "+s.error) : h("span",{ style:{ color:colors.muted } }, "—")),
+          h("td",{ style:{ ...td, whiteSpace:"nowrap" } },
+            h("button",{ "data-svnolock":"1", disabled:busy==="v"+d, onClick:async()=>{ setBusy("v"+d); try{ await idpShow(d); }catch(e){ alert("PDF not made: "+(e.message||e)); } setBusy(""); }, style:{ ...btnSmall, marginRight:6 } }, busy==="v"+d ? "Making…" : "👁 PDF"),
+            d!==idpToday() && !(s && s.id) ? h("button",{ "data-svnolock":"1", disabled:busy==="s"+d || /^✓/.test(msg[d]||""), onClick:async()=>{ setBusy("s"+d); const u = hwMe(); const r = await idpToDrive(d, (u && (u.employee_name||u.username)) || "App");
+                setMsg(m=>({ ...m, [d]: r.ok ? "✓ Saved in the Drive" : "✗ "+(r.why||r.error||"not saved") })); setBusy(""); if(r.ok) load(); }, style:btnSmall }, busy==="s"+d ? "Saving…" : "⬆ Save to the Drive") : null,
+            msg[d] ? h("div",{ style:{ fontSize:11.5, marginTop:3, color:/^✓/.test(msg[d])?"#0f6b4f":colors.danger } }, msg[d]) : null)); }))));
 }
 function SweepTopBtn({ user }){
   const [open,setOpen] = useState(false); if(!sweepCanUse(user)) return null;
