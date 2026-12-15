@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T05:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T08:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -50562,6 +50562,31 @@ async function pbGroup(cn){
   lines.forEach(x=>{ if(x.piece && imtSameU(x.uom||"","Kg")){ const n = x.buy && Number(x.buy.nos)>0 ? Number(x.buy.nos) : 0; x.kg_each = n ? imtR(x.need/n,3) : imtR(x.per_unit,3); } });   // 2026-11-26T16:00:00Z
   return lines;
 }
+// 2026-12-15T08:00:00Z (260187 Veetech): before a Purchase BOM is sent, its lines must match the Production BOM as it is now.
+// Returns plain-language differences ([] = up to date). Lines Purchase added by hand are not compared.
+async function pbStaleDiff(cn, lines){
+  let live = await pbGroup(cn);
+  const norm = (b)=>{ try{ return b ? JSON.stringify(bpNorm(b)) : ""; }catch(e){ return JSON.stringify(b||""); } };
+  const locked = new Set((lines||[]).filter(l=>l && pbLineLocked(l)).map(l=>l.key));   // lines the MD approved stay as approved — not compared
+  const mine = (lines||[]).filter(l=>l && !l.added && !locked.has(l.key)); live = live.filter(l=>!locked.has(l.key));
+  const S = new Map(mine.map(l=>[l.key, l])); const L = new Map(live.map(l=>[l.key, l])); const out = [];
+  const u = (l)=> l.uom ? " "+l.uom : "";
+  live.forEach(l=>{ const o = S.get(l.key);
+    if(!o){ out.push("new in the Production BOM: "+pbName(l)+" ("+imtR(l.need,3)+u(l)+")"); return; }
+    if(Math.abs((Number(o.need)||0)-(Number(l.need)||0))>1e-6) out.push(pbName(l)+": "+imtR(Number(o.need)||0,3)+" → "+imtR(Number(l.need)||0,3)+u(l));
+    else if(norm(o.buy)!==norm(l.buy)) out.push(pbName(l)+": buying plan changed"); });
+  mine.forEach(o=>{ if(!L.has(o.key)) out.push("no longer in the Production BOM: "+pbName(o)); });
+  return out;
+}
+// 2026-12-15T08:00:00Z: the refresh itself — re-read the Production BOM and stock; rates/quotes, added lines and MD-approved lines are kept
+async function pbRefreshLines(cn, row, cur){
+  const old = { ...(row||{}), lines: cur || (row && row.lines) || [] };
+  let ls = await pbBuild(cn, old);
+  const keep = new Map((old.lines||[]).filter(l=>l.appr).map(l=>[l.key,l]));
+  ls = ls.map(l=>{ const o = keep.get(l.key); if(o && o.open && !l.open) return l; return o ? (pbLineLocked(o) ? o : { ...l, appr:o.appr }) : l; });
+  keep.forEach((o,k)=>{ if(pbLineLocked(o) && !o.open && !ls.some(l=>l.key===k)) ls.push(o); });
+  return ls;
+}
 async function pbLiveMap(cn){ try{ const ls = await pbGroup(cn); return new Map(ls.map(l=>[l.key, { buy:l.buy||null, layout:l.layout||[], need:l.need }])); }catch(e){ return new Map(); } }
 async function pbBuild(cn, old){
   const lines = await pbGroup(cn);
@@ -50732,6 +50757,7 @@ function PbModal({ cn, user, onClose }){
   const [addL,setAddL] = useState(null);   // 2026-11-13T06:00: + Add a line (not in the Production BOM)
   const [pick,setPick] = useState({}); const [ovOk,setOvOk] = useState(false); const [lbk,setLbk] = useState(null);   // 2026-12-04T08:00:00Z: line-by-line approval
   const [pbomPp,setPbomPp] = useState(null);   // 2026-12-06T16:00:00Z: Production BOM problems
+  const [autoRef,setAutoRef] = useState(null);   // 2026-12-15T08:00:00Z: { diffs, was, now } — refreshed by itself
   const pbSaveRef = useRef(null);
   const pbMissSig = lines.filter(l=>l.added && l.add_kind==="missing").map(l=>l.key).join(",");   // 2026-11-23T08:00:00Z
   useEffect(()=>{ if(!pbMissSig) return; pbThDoneMap(cn).then(m=>setLines(ls=>ls.map(l=>l.added && l.add_kind==="missing" ? { ...l, th_done:!!m.get(l.key) } : l))).catch(()=>{}); },[pbMissSig]); const pbGuardMsg = "Purchase BOM "+cn+" — changes not saved";
@@ -50753,12 +50779,16 @@ function PbModal({ cn, user, onClose }){
     // the Purchase BOM saves, but goes for endorsement only when the Production BOM is clean. A Purchase BOM past draft is left alone.
     if(!g.row || editable){ let pp = []; try{ pp = await pbomProblems(cn); }catch(e){ pp = []; } setPbomPp(pp); } else setPbomPp([]);
     const autoBuild = !!g.row && editable && !(g.row.lines||[]).length;   // 2026-11-15T09:30:00Z (refresh build): an empty draft fills itself
+    let staleD = [];   // 2026-12-15T08:00:00Z: a Draft / Sent-back Purchase BOM older than the Production BOM refreshes itself on opening
+    if(!rebuild && !autoBuild && g.row && editable && who && who.canMake){ try{ staleD = await pbStaleDiff(cn, g.row.lines||[]); }catch(e){ staleD = []; } }
+    if(staleD.length){ ls = await pbRefreshLines(cn, g.row); setAutoRef({ diffs:staleD, was:Number(g.row.total)||0, now:pbTotals(ls, pack).total }); }
+    else if(rebuild) setAutoRef(null);
     if(!g.row || (rebuild && editable) || autoBuild) ls = await pbBuild(cn, g.row);
     if(g.row && ((rebuild && editable) || autoBuild)){   // 2026-12-04T08:00:00Z: approved lines stay exactly as approved; a sent-back line keeps its note
       const keep = new Map((g.row.lines||[]).filter(l=>l.appr).map(l=>[l.key,l]));
       ls = ls.map(l=>{ const o = keep.get(l.key); if(o && o.open && !l.open) return l; return o ? (pbLineLocked(o) ? o : { ...l, appr:o.appr }) : l; });   // 2026-12-12T03:00:00Z: a closed open item goes to the MD post again
       keep.forEach((o,k)=>{ if(pbLineLocked(o) && !o.open && !ls.some(l=>l.key===k)) ls.push(o); }); }
-    setSt({ g, who, pack, packRow:pk.row||null, po, client:(so&&so.customer_name)||"", plan }); setLines(ls); setDirty(!g.row || !!rebuild || (autoBuild && ls.length>0));
+    setSt({ g, who, pack, packRow:pk.row||null, po, client:(so&&so.customer_name)||"", plan }); setLines(ls); setDirty(!g.row || !!rebuild || (autoBuild && ls.length>0) || staleD.length>0);
   };
   useEffect(()=>{ load(false);
     sb.from("vendor_tbl").select("vendor_name").eq("is_archived",false).order("vendor_name").then(r=>{ if(r && !r.error) setVendors((r.data||[]).map(v=>v.vendor_name)); });
@@ -50780,21 +50810,21 @@ function PbModal({ cn, user, onClose }){
     if(unitChanged && (l.quotes||[]).length) setMsg(pbName(l)+": unit changed to "+nx.uom+" — its rates were cleared; enter the vendor's rate per "+nx.uom+"."); };
   const issues = lines.map(l=>({ l, why:pbLineIssue(l) })).filter(x=>x.why);
   const setL = (key, patch)=>{ setLines(ls=>ls.map(l=>l.key===key ? { ...l, ...patch } : l)); setDirty(true); };
-  const record = (extra)=>{ const t = pbTotals(lines, st.pack);
-    return { contract_number:cn, lines: (extra && extra.status==="endorse") ? lines.map(l=>pbLnSt(l)==="back" ? { ...l, appr:{ state:"", last_back:l.appr } } : l) : lines, pack_value:t.pack, stock_value:t.stock, buy_value:t.buy, total:t.total, po_value:st.po.value||null, pct:pbPct(t.job, st.po.value), est_value:t.est||null, to_stock:t.tostock, job_value:t.job, updated_by:W.me, updated_at:new Date().toISOString(), ...(extra||{}) }; };
+  const record = (extra, L0)=>{ const LL = L0 || lines; const t = pbTotals(LL, st.pack);
+    return { contract_number:cn, lines: (extra && extra.status==="endorse") ? LL.map(l=>pbLnSt(l)==="back" ? { ...l, appr:{ state:"", last_back:l.appr } } : l) : LL, pack_value:t.pack, stock_value:t.stock, buy_value:t.buy, total:t.total, po_value:st.po.value||null, pct:pbPct(t.job, st.po.value), est_value:t.est||null, to_stock:t.tostock, job_value:t.job, updated_by:W.me, updated_at:new Date().toISOString(), ...(extra||{}) }; };
   // new rates also go to the line's Vendors sub-form (Material rates)
   const mirror = async()=>{ for(const l of lines){ if(!l.rate_id || pbIsOv(l)) continue; for(const q of (l.quotes||[])){ if(!q._new) continue;   // a changed line never updates the master
       try{ await sb.from("material_rate_vendor_tbl").insert({ rate_id:l.rate_id, material_shape:l.shape, material_spec:l.spec, material_grade:l.grade, uom:l.uom||null, vendor_name:q.vendor,
         rate:Number(q.rate_fc)||Number(q.rate), rate_unit:l.uom||null, unit_factor:1, rate_in_uom:Number(q.rate), rate_date:q.date||toISODate(new Date()), came_by:q.came_by||"Email quote",
         ref:q.ref||null, note:"Purchase BOM "+cn+(q.ccy && q.ccy!=="INR" ? " · "+q.ccy+" "+q.rate_fc+" × "+q.fx : ""), entered_by:W.me }); }catch(e){} } }
     setLines(ls=>ls.map(l=>({ ...l, quotes:(l.quotes||[]).map(q=>{ const { _new, ...r } = q; return r; }) }))); };
-  const save = async(extra, what)=>{
-    const rec = record(extra);
+  const save = async(extra, what, L0)=>{
+    const rec = record(extra, L0);
     let res;
     if(row) res = await sb.from("purchase_bom_tbl").update({ ...rec, history:pbHist(row, W.me, what||"Saved") }).eq("id",row.id).select().single();
     else res = await sb.from("purchase_bom_tbl").insert({ status:"draft", owner:W.owner||W.me, created_by:W.me, ...rec, history:pbHist(null, W.me, what||"Made") }).select().single();
     if(res.error) throw (/to_stock|job_value/.test(res.error.message||"") ? new Error("Run "+B3_SQL+" first (both companies).") : res.error);
-    try{ await pbAddCards(cn, lines, W.me); }catch(e){}   // 2026-11-23T08:00:00Z
+    try{ await pbAddCards(cn, L0 || lines, W.me); }catch(e){}   // 2026-11-23T08:00:00Z
     await mirror(); setDirty(false); return res.data;
   };
   const run = async(tag, fn)=>{ setBusy(tag); setMsg(""); try{ await fn(); }catch(e){ setMsg(String((e&&e.message)||e)); } setBusy(""); };
@@ -50828,12 +50858,21 @@ function PbModal({ cn, user, onClose }){
     if(issues.length){ setMsg("Before it can go: "+issues.slice(0,6).map(x=>pbName(x.l)+" — "+x.why).join("; ")+(issues.length>6?" …":"")); return; }
     if((pbomPp||[]).length){ setMsg("Before it can go: fix the "+pbomPp.length+" red Production BOM line"+(pbomPp.length===1?"":"s")+" at the top (Fix → pick Shape → Spec → Grade)."); return; }   // 2026-12-06T18:00:00Z
     if(!lines.length){ setMsg("The Production BOM has no lines yet."); return; }
+    // 2026-12-15T08:00:00Z (260187): an old copy never goes — the app refreshes it by itself and shows the new total in the one question below
+    let SL = lines, SD = [], wasT = T.total;
+    { let D = null; try{ D = await pbStaleDiff(cn, lines); }catch(e){ D = null; }   // if the check itself fails, the send is not stopped
+      if(D && D.length){ SL = await pbRefreshLines(cn, row, lines); SD = D; setLines(SL); setDirty(true);
+        const nowT = pbTotals(SL, st.pack).total; setAutoRef({ diffs:D, was:wasT, now:nowT });
+        const iss = SL.map(l=>({ l, why:pbLineIssue(l) })).filter(x=>x.why);
+        if(iss.length){ setMsg("The Production BOM had changed, so the app refreshed this Purchase BOM (see the yellow strip). Before it can go: "+iss.slice(0,6).map(x=>pbName(x.l)+" — "+x.why).join("; ")+(iss.length>6?" …":"")+". Then press Send again."); return; } } }
+    const ST = pbTotals(SL, st.pack);
     const thSends = W.isTH && !W.isPM && !W.isSA;   // 2026-11-12: the Technical Head standing in — the Purchase Manager or a Super Admin endorses
-    if(!confirm("Send the Purchase BOM of "+cn+" (₹"+imtMoney(T.total)+") to the Purchase Manager ("+mrvNames(W.pm)+")"+(thSends ? " — or a Super Admin ("+mrvNames(W.sas)+") while the Purchase Manager is away —" : "")+" for endorsement?")) return;
-    const saved = await save({ status:"endorse", sent_by:W.me, sent_at:new Date().toISOString(), back_note:null, back_by:null, back_at:null, back_from:null }, "Sent for endorsement");
+    if(!confirm((SD.length ? "The Production BOM had changed, so the app has refreshed this Purchase BOM:\n • "+SD.slice(0,6).join("\n • ")+(SD.length>6?"\n • … and "+(SD.length-6)+" more":"")+"\n\nTotal ₹"+imtMoney(wasT)+" → ₹"+imtMoney(ST.total)+"\n\n" : "")+"Send the Purchase BOM of "+cn+" (₹"+imtMoney(ST.total)+") to the Purchase Manager ("+mrvNames(W.pm)+")"+(thSends ? " — or a Super Admin ("+mrvNames(W.sas)+") while the Purchase Manager is away —" : "")+" for endorsement?")) return;
+    const saved = await save({ status:"endorse", sent_by:W.me, sent_at:new Date().toISOString(), back_note:null, back_by:null, back_at:null, back_from:null }, SD.length ? "Refreshed to the Production BOM by the app, then sent for endorsement" : "Sent for endorsement", SL);
+    setAutoRef(null);
     try{ await sb.from("task_tbl").update({ status:"done", approved_by:"App (sent for endorsement)", approved_at:new Date().toISOString(), moved_by:"App", moved_at:new Date().toISOString(), moved_what:"Purchase BOM sent for endorsement — card closed" }).eq("ref",PBUPD_PFX+cn).neq("status","done"); }catch(e){}   // 2026-12-05T07:00:00Z
-    await notifyPeople(thSends ? Array.from(new Set([...W.pm, ...W.sas])) : W.pm, "Purchase BOM "+cn+(st.client?" "+st.client:"")+" sent by "+W.me+" for your endorsement — ₹"+imtMoney(T.total)+".", "order_status", { kind:"act", open:{ tab:"order_board" }, group:"pb:"+cn+":endorse" });
-    await logAudit("UPDATE","purchase_bom_tbl",cn,"Purchase BOM sent for endorsement: ₹"+imtMoney(T.total),user?.username||W.me,null,{ id:saved.id });
+    await notifyPeople(thSends ? Array.from(new Set([...W.pm, ...W.sas])) : W.pm, "Purchase BOM "+cn+(st.client?" "+st.client:"")+" sent by "+W.me+" for your endorsement — ₹"+imtMoney(ST.total)+".", "order_status", { kind:"act", open:{ tab:"order_board" }, group:"pb:"+cn+":endorse" });
+    await logAudit("UPDATE","purchase_bom_tbl",cn,"Purchase BOM sent for endorsement: ₹"+imtMoney(ST.total)+(SD.length ? " (refreshed by the app first: "+SD.length+" change"+(SD.length===1?"":"s")+")" : ""),user?.username||W.me,null,{ id:saved.id });
     try{ await ospSync([cn], W.me); }catch(e){} await load(false); });
   const endorse = ()=> run("endorse", async()=>{
     if(!(W.isPM || W.isSA || (W.isTH && row && row.sent_by!==W.me))){ noPermission("endorse the Purchase BOM",{ posts:["purchase_manager","technical_head"], roles:["super_admin"] }); return; }
@@ -51040,6 +51079,11 @@ function PbModal({ cn, user, onClose }){
     ["Approved "+(row&&row.approved_by?"by "+row.approved_by:""), status==="approved"] ];
   return h(OsModal,{ title:"Purchase BOM — "+cn+(st.client?" "+st.client:""), sub:"Owner: "+(W.owner||"not assigned (Procurement card)")+" · round "+((row&&row.round)||1)+" · rates in ₹", onClose:()=>{ if(dirty && editable && !confirm("Close without saving?")) return; onClose(); }, width:1240 },
     h("datalist",{id:"pb-vendors"}, vendors.map(v=>h("option",{key:v,value:v}))),
+    autoRef && editable ? h("div",{"data-testid":"pb-autoref",style:{background:"#fff6d6",border:"1px solid #e8c98a",borderRadius:8,padding:"8px 12px",marginBottom:8,fontSize:12.5,color:"#5c4200"}},
+      h("div",{style:{fontWeight:700,marginBottom:3}},"↻ The Production BOM had changed, so the app refreshed this Purchase BOM by itself — check the lines below, then Save or Send"),
+      h("div",null,"Total ₹"+imtMoney(autoRef.was)+" → ₹"+imtMoney(autoRef.now)+" (before rates for any new lines)"),
+      h("ul",{style:{margin:"4px 0 0 18px",padding:0}}, autoRef.diffs.slice(0,12).map((d,i)=>h("li",{key:i},d)), autoRef.diffs.length>12 ? h("li",null,"… and "+(autoRef.diffs.length-12)+" more") : null),
+      h("div",{style:{marginTop:4,color:colors.muted,fontSize:11.5}},"Vendor rates already entered, lines Purchase added, and lines the MD approved are kept.")) : null,
     (pbomPp||[]).length && ["draft","back"].includes(status) ? h(PbomFixPanel,{ cn, pp:pbomPp, user, uoms, canMake:!!W.canMake, onFixed:async()=>{ let pp = []; try{ pp = await pbomProblems(cn); }catch(e){} setPbomPp(pp); }, onRebuild:()=>load(true) }) : null,   // 2026-12-06T18:00:00Z
     h("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:8}},
       pill(PB_ST[status]||status, PB_TONE[status]||PB_TONE.draft),
