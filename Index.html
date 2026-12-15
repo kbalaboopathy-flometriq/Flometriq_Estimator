@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T08:30:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T10:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4831,6 +4831,8 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
   const isTechHeadRole = user.role==="technical_head";   // 235
   const [calcAccess,setCalcAccess] = useState(user.role==="super_admin" || user.role==="technical_head");   // Engineering Calc: Super Admin, Technical Head, Design & Estimation
   useEffect(()=>{ let live=true; cwCanUse(user).then(v=>{ window.__cwAccess = v; if(live) setCalcAccess(v); }); return ()=>{ live=false; }; },[user?.id, user?.role]);
+  const [vlAccess,setVlAccess] = useState(user.role==="super_admin");   // 2026-12-15T10:00:00Z: Purchase › Vendor ledgers (read only, by post)
+  useEffect(()=>{ let live=true; vlCanOpen(user).then(v=>{ if(live) setVlAccess(v); }).catch(()=>{}); return ()=>{ live=false; }; },[user?.id, user?.role, user?.username]);
   const [vendAccess,setVendAccess] = useState(user.role==="admin" || user.role==="super_admin");   // 2026-10-28T07:00:00Z: Purchase -> Vendors
   useEffect(()=>{ let live=true; vendorRights(user).then(r=>{ if(live) setVendAccess(!!r.view); }); return ()=>{ live=false; }; },[user?.id, user?.role, user?.username]);
   const [openGroup,setOpenGroup] = useState(null);
@@ -4916,7 +4918,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
       { label:"Procurement", tabs:[{key:"proc_list",label:"Procurement list"},{key:"proc_gantt",label:"Procurement Gantt"},{key:"proc_reports",label:"Procurement reports"},{key:"pur_insights",label:"Purchase Insights"},{key:"pr_list",label:"Purchase Requisitions"},...(poAccess?[{key:"purchase_owners",label:"Purchase Owners"}]:[])] },
       { label:"Registers", tabs:[{key:"po_register",label:"Purchase Register"},{key:"grn_bill_pending",label:"Bill Not Recd — GRN raised"},{key:"mtc_awaited",label:"🧪 MTC awaited"},{key:"end_user_rules",label:"End User Rules"}] },   // 173: from Stores; 209: Purchase Register; 237: End User Rules
       { label:"Price List", tabs:[ ...(canSeeValvePrice(user)?[{key:"valve_price_purchase",label:"Valves"}]:[]), ...(isAdmin?[{key:"price_list",label:"Price List"}]:[]) ] },
-      ...(vendAccess ? [{ label:"Vendors", tabs:[{key:"vendors",label:"Vendors"}] }] : []),   // 2026-10-28T07:00:00Z: its own gateway
+      ...((vendAccess || vlAccess) ? [{ label:"Vendors", tabs:[...(vendAccess?[{key:"vendors",label:"Vendors"}]:[]), ...(vlAccess?[{key:"pur_vendor_ledger",label:"📒 Vendor ledgers"}]:[])] }] : []),   // 2026-10-28T07:00:00Z: its own gateway · 2026-12-15T10:00:00Z: + Vendor ledgers
       { label:"Inventory", tabs:[{key:"imt_approvals",label:"Inventory approvals"},{key:"material_rates",label:"Material rates"},{key:"buy_rules",label:"Buy rules"},{key:"rate_review",label:"📅 Monthly rate review"},{key:"apr_wanted",label:"Approved rates wanted"},...(utAccess?[{key:"imt_units",label:"Unit tracker"}]:[])] },   // 348 · 352 · 353 · 2026-11-12
       { label:"Purchase BOM", tabs:[{key:"pb_approvals",label:"BOM approvals"},{key:"pb_budget",label:"Budget control"},{key:"sp_report",label:"Spend report"}] },   // 2026-11-10T17:00 · 2026-11-12 Part B
     ]};
@@ -67135,6 +67137,7 @@ function App() {
   let accTabMode = _codeTab ? (isCodeAdmin(user) ? "full" : "none") : _mLv ? (_mLv==="none" ? "none" : "full") : accessMenuMode(accessTabMenu(tab)); void accTick;
   if(tab==="po_register" && window.__poAll && accTabMode==="none") accTabMode = "view";   // 301
   if(tab==="purchase_owners" && accTabMode==="none") accTabMode = "view";
+  if(tab==="pur_vendor_ledger" && accTabMode==="none") accTabMode = "view";   // 2026-12-15T10:00:00Z: the screen checks its own posts
   if(tab==="imt_units" && accTabMode==="none") accTabMode = "view";
   if((tab==="orders_money" || OM_KEYS.includes(tab)) && accTabMode==="none") accTabMode = "full";
   if(MFG_KEYS.includes(tab) && accTabMode==="none") accTabMode = "full";   // 2026-11-15T20:00:00Z: the Production screens check their own posts   // 2026-11-15T11:00:00Z: the screen checks its own posts
@@ -67434,6 +67437,7 @@ function App() {
     tab==="customer_bulk_upload"?h(CustomerBulkUpload,{user:uTab}):
     tab==="customer_insights"?h(CustomerInsightsScreen,{user}):
     tab==="purchase_owners"?h(PurchaseOwnersScreen,{user}):
+    tab==="pur_vendor_ledger"?h(VendorLedgerScreen,{user}):
     tab==="customers"?h(CustomersScreen,{user:uTab}):
     tab==="end_user_rules"?h(EndUserRulesScreen,{user:uTab}):   // 237
     tab==="vendors"?h(VendorsScreen,{user:uTab}):   // rights checked inside (2026-10-28T07:00:00Z)
@@ -110792,6 +110796,65 @@ function AccVoucherList({ C, A, onOpen, mode, user, onChanged }){
       : [h("tr",{key:"n"},h("td",{colSpan:bulkOK?8:7,style:{...accTd,color:colors.muted}},"No vouchers match."))]));
 }
 
+// ============ 2026-12-15T10:00:00Z: PURCHASE › VENDOR LEDGERS — read only, by post ============
+// The Purchase Manager (Keerthi), the purchase owners (Purchase Engineer: Nevil Edwin, D. Damodaran), Accounts and the Super Admins
+// can read any vendor's ledger: every bill, payment, debit note and advance with the running balance, the PO and GRN behind each bill,
+// and the bills still unpaid with their age. Nothing can be entered or changed here — corrections go to Accounts.
+const VL_POSTS = ["purchase_manager","purchase_engineer","accounts","finance_director","accountant"];
+async function vlCanOpen(user){
+  if(!user) return false; if(user.role==="super_admin") return true;
+  try{ await loadPostPeople(); }catch(e){}
+  const me = await taskMyEmployeeName(user);
+  return VL_POSTS.some(k=>{ try{ return postHolders(k).includes(me); }catch(e){ return false; } });
+}
+function vlWho(){ const n = new Set(); ["purchase_manager","purchase_engineer","accounts"].forEach(k=>{ try{ postHolders(k).forEach(x=>n.add(x)); }catch(e){} }); return Array.from(n); }
+function VendorLedgerScreen({ user }){
+  const [ok,setOk] = useState(null); const [C,setC] = useState(null); const [lid,setLid] = useState(null);
+  const [links,setLinks] = useState(null); const [vv,setVv] = useState(null);
+  useEffect(()=>{ let alive=true; (async()=>{ const can = await vlCanOpen(user); if(!alive) return; setOk(can); if(!can) return;
+    try{ const c = await accLoad(false); if(alive) setC(c); }catch(e){ if(alive) setC({ missing:true }); } })(); return ()=>{ alive=false; }; },[user && user.username]);
+  const C2 = useMemo(()=>{ if(!C || C.missing) return null; let M; try{ M = accMoneySets(C); }catch(e){ return null; }
+    return { ...C, ledgers:C.ledgers.filter(l=>M.cred.has(l.group_id)) }; },[C]);
+  useEffect(()=>{ setLinks(null); if(!lid || !C2) return; let alive=true; (async()=>{
+    const vids = Array.from(new Set(C2.lines.filter(ln=>ln.ledger_id===lid && ln._v && ln._v.status!=="Cancelled").map(ln=>ln._v.id)));
+    let L = []; for(let i=0;i<vids.length;i+=200){ const r = await sb.from("acc_voucher_po_link_tbl").select("voucher_id,voucher_no,po_no,grn_nos,amount").in("voucher_id", vids.slice(i,i+200)); L = L.concat(r.data||[]); }
+    const pos = Array.from(new Set(L.map(x=>x.po_no).filter(Boolean)));
+    let G = []; for(let i=0;i<pos.length;i+=200){ const r = await sb.from("grn_header").select("grn_no,grn_date,po_no,bill_no").in("po_no", pos.slice(i,i+200)); G = G.concat(r.data||[]); }
+    if(alive) setLinks({ L, G }); })(); return ()=>{ alive=false; }; },[lid, C2]);
+  const head = h("div",{style:{marginBottom:10}},
+    h("div",{style:{fontSize:18,fontWeight:700,color:"#085041"}},"📒 Vendor ledgers"),
+    h("div",{style:{fontSize:12.5,color:colors.muted,marginTop:2}},"Read only. Any vendor's bills, payments, debit notes and advances, the PO and GRN behind each bill, and what is still unpaid. A correction goes to Accounts ("+(postHolders("accounts").join(" or ")||"Accounts")+")."));
+  if(ok===null) return h("div",{style:{padding:16}}, head, h("div",{style:{color:colors.muted}},"Checking your post…"));
+  if(!ok) return h("div",{style:{padding:16}}, head, h("div",{style:{background:"#fbe7e4",border:"1px solid #e3b3ac",borderRadius:8,padding:"10px 14px",fontSize:13}},
+    "Vendor ledgers are open to the Purchase Manager, the purchase owners (Purchase Engineer), Accounts and the Super Admins. Your post isn't one of these. If you need it, ask a Super Admin (Ponnarasi, Deepak Ram Boopathy or Bala Boopathy). Now open to: "+(vlWho().join(", ")||"—")+"."));
+  if(!C) return h("div",{style:{padding:16}}, head, h("div",{style:{color:colors.muted}},"Loading the books…"));
+  if(!C2) return h("div",{style:{padding:16}}, head, h("div",{style:{color:"#a3312a"}},"The books couldn't be read. Press the app's Refresh and try again; if it still fails, tell Accounts."));
+  // the PO / GRN of each bill of the chosen vendor
+  const byV = {}; ((links&&links.L)||[]).forEach(x=>{ (byV[x.voucher_id] = byV[x.voucher_id] || []).push(x); });
+  const grnOf = (po)=> ((links&&links.G)||[]).filter(g=>g.po_no===po);
+  const billRows = lid ? Array.from(new Map(C2.lines.filter(ln=>ln.ledger_id===lid && ln._v && ln._v.status!=="Cancelled" && Number(ln.cr)>0).map(ln=>[ln._v.id, ln._v])).values())
+    .sort((a,b)=>b.voucher_date.localeCompare(a.voucher_date)) : [];
+  const v = vv && C2.vById ? C2.vById[vv] : null;
+  return h("div",{style:{padding:16}}, head,
+    h(AccLedgerView,{ C:C2, user, ledgerId:lid, onPick:setLid, onOpen:id=>setVv(id) }),
+    lid ? h(AccBillsDuePanel,{ key:"vlbd"+lid, C:C2, ledgerId:lid, onOpen:id=>setVv(id) }) : null,
+    lid ? accCard("Bills — the PO and GRN behind each",
+      !links ? h("div",{style:{color:colors.muted,fontSize:12.5}},"Reading the PO links…") :
+      accTable(h("tr",null, ...["Date","Voucher","Type","Amount","PO","GRN"].map((t,i)=>h("th",{key:i,style:{...accTh,textAlign:i===3?"right":"left"}},t))),
+        billRows.length ? billRows.map(b=>{ const ls = byV[b.id]||[]; const amt = (b._lines||[]).filter(x=>x.ledger_id===lid).reduce((n,x)=>n+(Number(x.cr)||0),0);
+          return h("tr",{key:b.id,className:"acc-click",onClick:()=>setVv(b.id)},
+            h("td",{style:{...accTd,whiteSpace:"nowrap"}},fmtDMY(b.voucher_date)), h("td",{style:{...accTd,whiteSpace:"nowrap"}},b.voucher_no), h("td",{style:accTd},accVType(b)),
+            h("td",{style:accNum},accInr(amt)),
+            h("td",{style:accTd}, ls.length ? Array.from(new Set(ls.map(x=>x.po_no).filter(Boolean))).join(", ") : h("span",{style:{color:colors.muted}},"not linked")),
+            h("td",{style:accTd}, (()=>{ const g = new Set(); ls.forEach(x=>{ String(x.grn_nos||"").split(/[,;\s]+/).filter(Boolean).forEach(n=>g.add(n)); if(x.po_no) grnOf(x.po_no).forEach(r=>g.add(r.grn_no)); }); return g.size ? Array.from(g).join(", ") : h("span",{style:{color:colors.muted}},"—"); })())); })
+        : [h("tr",{key:"n"},h("td",{colSpan:6,style:{...accTd,color:colors.muted}},"No bills in the books for this vendor."))], "calc(45vh / var(--uiz,1))")) : null,
+    v ? h(OsModal,{ title:"Voucher "+v.voucher_no, sub:fmtDMY(v.voucher_date)+" · "+accVType(v)+" · read only", onClose:()=>setVv(null), width:720 },
+      accTable(h("tr",null, ...["Ledger","Debit","Credit","Note"].map((t,i)=>h("th",{key:i,style:{...accTh,textAlign:i===1||i===2?"right":"left"}},t))),
+        (v._lines||[]).map((ln,i)=>h("tr",{key:i}, h("td",{style:accTd},(C2.lById[ln.ledger_id]||{}).name||""), h("td",{style:accNum},Number(ln.dr)?accInr(ln.dr):""), h("td",{style:accNum},Number(ln.cr)?accInr(ln.cr):""), h("td",{style:{...accTd,fontSize:11.5}},ln.note||""))), "50vh"),
+      v.narration ? h("div",{style:{fontSize:12.5,marginTop:8}}, h("b",null,"Narration: "), v.narration) : null,
+      (byV[v.id]||[]).length ? h("div",{style:{fontSize:12.5,marginTop:6}}, h("b",null,"PO: "), Array.from(new Set(byV[v.id].map(x=>x.po_no).filter(Boolean))).join(", ")) : null,
+      h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:8}},"Read only — a correction goes to Accounts.")) : null);
+}
 function AccLedgerView({ C, ledgerId, onPick, onOpen, user }){
   const l = C.lById[ledgerId];
   const opts = useMemo(()=>C.ledgers.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(accLedgerLabel),[C]);
