@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-16T16:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-16T17:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -78068,6 +78068,41 @@ async function clkWarn(){   // 2026-11-27T10:00:00Z: a gentle reminder only — 
   try{ const who = clkWho(), k = "clkLog|"+who+"|"+toISODate(new Date()); if(!localStorage.getItem(k)){ localStorage.setItem(k,"1"); await logAudit("NOTE","clock",who,"Computer clock "+clkTxt()+" — app corrected to server time",who); } }catch(e){}
 }
 function clkPdfGate(){ return true; }   // 2026-11-27T10:00:00Z: no PDF block — a wrong computer clock no longer harms the data
+// 2026-12-16T17:00:00Z: sweepMarkers was lost in a build around 30 Nov 2026 — every sign-in since then tried the night jobs, failed and gave up
+// without a word (last night run: 29 Nov). Restored here: last run of each job = its marker row "__sweep:<key>__" in order_stage_tbl.
+async function sweepMarkers(){
+  const { data, error } = await sb.from("order_stage_tbl").select("contract_number,esc,updated_at").like("contract_number","__sweep:%");
+  if(error) throw error; const M = {};
+  (data||[]).forEach(r=>{ const m = /^__sweep:(.+)__$/.exec(String(r.contract_number||"")); if(!m) return; const e = r.esc||{};
+    M[m[1]] = { at:r.updated_at || e.at || null, by:e.by||"", err:e.err||"" }; });
+  return M; }
+// 2026-12-16T17:00:00Z (option b): after the 17-day stop, only the jobs that close / tidy things run by themselves at first.
+// The jobs that send cards, letters and bells are HELD until a Super Admin releases each one in Admin › 🔄 Refresh data.
+const SWEEP_TIDY = ["osp","stgdue","stepheal","bell"];
+const SWEEP_HOLD_KEY = "sweep_hold";
+let SWEEP_HOLD = null;   // { keys:[...], by, at }
+async function sweepHoldLoad(M){
+  try{ const { data, error } = await sb.from("grid_settings_tbl").select("val").eq("key",SWEEP_HOLD_KEY).maybeSingle(); if(error) throw error;
+    if(data && data.val){ SWEEP_HOLD = data.val; return SWEEP_HOLD; }
+    // first sign-in on this build: hold every night job that is not a tidy job, if the night run has been stopped for more than 2 days
+    const o = M && M.osp && M.osp.at ? new Date(M.osp.at).getTime() : 0;
+    const keys = (!o || Date.now()-o > 2*864e5) ? SWEEPS.filter(s=>sweepWhen(s)==="night" && !SWEEP_TIDY.includes(s.k)).map(s=>s.k) : [];
+    SWEEP_HOLD = { keys, by:"App", at:new Date().toISOString(), why:"Night jobs stopped 29 Nov – 16 Dec 2026; senders held so the team is not flooded" };
+    await sb.from("grid_settings_tbl").upsert({ key:SWEEP_HOLD_KEY, val:SWEEP_HOLD, updated_by:"App", updated_at:new Date().toISOString() }, { onConflict:"key" });
+  }catch(e){ if(!SWEEP_HOLD) SWEEP_HOLD = { keys:SWEEPS.filter(s=>sweepWhen(s)==="night" && !SWEEP_TIDY.includes(s.k)).map(s=>s.k), by:"App", at:null }; }
+  return SWEEP_HOLD; }
+const sweepHeld = (k)=> !!(SWEEP_HOLD && (SWEEP_HOLD.keys||[]).includes(k));
+async function sweepHoldSet(k, hold, by){
+  const keys = new Set((SWEEP_HOLD && SWEEP_HOLD.keys)||[]); if(hold) keys.add(k); else keys.delete(k);
+  const v = { ...(SWEEP_HOLD||{}), keys:Array.from(keys), by, at:new Date().toISOString() };
+  const { error } = await sb.from("grid_settings_tbl").upsert({ key:SWEEP_HOLD_KEY, val:v, updated_by:by, updated_at:new Date().toISOString() }, { onConflict:"key" });
+  if(error) throw error; SWEEP_HOLD = v;
+  try{ const s = SWEEPS.find(x=>x.k===k); await logAudit("UPDATE","grid_settings_tbl",SWEEP_HOLD_KEY,(hold?"Night job held: ":"Night job released: ")+(s?s.l:k), by); }catch(e){} }
+// a night job not run for 2 days (and not held) → siren to the Super Admins, so a stop can never be silent again
+function sweepStaleCheck(M){
+  try{ const old = SWEEPS.filter(s=>sweepWhen(s)==="night" && !sweepHeld(s.k)).filter(s=>{ const m = M[s.k]; return m && m.at && Date.now()-new Date(m.at).getTime() > 2*864e5; });
+    if(old.length) hwRaise("sweepstale", "Night jobs not run for 2 days", old.length+" night job"+(old.length>1?"s have":" has")+" not run for more than 2 days: "+old.map(s=>s.l+" (last "+fmtDMYTime(M[s.k].at)+")").join("; ")+".",
+      "Admin › 🔄 Refresh data › Run the job. If it fails or stops again, send the incident report to Claude.", { jobs:old.map(s=>s.k) }); }catch(e){} }
 async function sweepClaim(k, old, by, force){
   const cn = sweepCn(k), at = new Date(nowS()).toISOString(), esc = { by, at };
   if(old && !force){ const { data, error } = await sb.from("order_stage_tbl").update({ updated_at:at, esc }).eq("contract_number",cn).eq("updated_at",old).select("contract_number"); return !error && !!(data && data.length); }
@@ -78079,7 +78114,7 @@ function sweepUnguard(){ try{ const re = /^(osStaleSweep|bellPurge|billAge|calSw
   try{ PGA_AT = 0; }catch(e){} try{ DREG_SYNC_AT = 0; }catch(e){} try{ DREG_CARD_AT = 0; }catch(e){} try{ BELL_PURGE_RUN = false; }catch(e){} try{ CHASE_SWEEP_AT = 0; }catch(e){} }
 async function sweepOne(k, user, screen){   // a screen that wants one sweep — email build: night sweeps still once a night
   try{ const s = SWEEPS.find(x=>x.k===k); if(!s || hwDbBad()) return; await clkCheck(); const M = await sweepMarkers(); const last = M[k]; const at = last ? new Date(last.at).getTime() : 0;
-    if(!sweepIsDue(s, at, screen)) return; const by = (user && user.username) || "App"; if(await sweepClaim(k, last ? last.at : null, by)) await sweepRunOne(s, by, user); }catch(e){} }
+    if(!sweepIsDue(s, at, screen)) return; if(!SWEEP_HOLD) await sweepHoldLoad(M); if(sweepHeld(k)) return; const by = (user && user.username) || "App"; if(await sweepClaim(k, last ? last.at : null, by)) await sweepRunOne(s, by, user); }catch(e){} }
 async function sweepRunOne(s, by, user, force){
   if(force) sweepUnguard();
   try{ await s.run(by, user); return ""; }
@@ -78092,13 +78127,17 @@ async function sweepTick(user){
   if(SWEEP_RUNNING || Date.now()-SWEEP_TICK_AT < 9*60000) return; SWEEP_TICK_AT = Date.now(); SWEEP_RUNNING = true;
   const by = (user && user.username) || "App";
   try{ if(hwDbBad()) return; await clkCheck();   // 2026-11-27T10:00:00Z: times are server time now, so every computer may run sweeps
-    let M; try{ M = await sweepMarkers(); }catch(e){ return; }
+    let M; try{ M = await sweepMarkers(); }catch(e){   // 2026-12-16T17:00:00Z: never give up silently again
+      hwRaise("sweepread", "Night jobs could not start", "The app could not read when the night jobs last ran: "+String((e && e.message) || e).slice(0,200)+". No night job ran at this sign-in.", "Admin › 🔄 Refresh data. If it shows the same error, send the incident report to Claude.", {}); return; }
+    await sweepHoldLoad(M);
     for(const s of SWEEPS){ const last = M[s.k]; const lastAt = last ? new Date(last.at).getTime() : 0;
-      if(!sweepIsDue(s, lastAt, false)) continue;   // email build: night / sign-in only — screen sweeps wait for their screen
+      if(!sweepIsDue(s, lastAt, false)) continue;
+      if(sweepHeld(s.k)) continue;   // held after the 29 Nov – 16 Dec stop — a Super Admin releases it in Refresh data   // email build: night / sign-in only — screen sweeps wait for their screen
       if(hwDbBad()) break;
       if(!(await sweepClaim(s.k, last ? last.at : null, by))) continue;
       await sweepRunOne(s, by, user);
-      await new Promise(r=>setTimeout(r, 4000)); } }
+      await new Promise(r=>setTimeout(r, 4000)); }
+    try{ sweepStaleCheck(await sweepMarkers()); }catch(e){} }
   finally{ SWEEP_RUNNING = false; } }
 function sweepStart(user){   // 2026-12-10T06:00:00Z EMAIL BUILD: once at sign-in — the clock check, the Grid setup timings, then any night sweep not yet run today. No timers.
   setTimeout(()=>{ clkCheck().catch(()=>{}); }, 8000);
@@ -78255,10 +78294,14 @@ function sweepCanUse(user){ if(!user) return false; if(user.role==="admin" || us
 function SweepPanel({ user }){
   const [M,setM] = useState(null); const [err,setErr] = useState(""); const [run,setRun] = useState({}); const [incs,setIncs] = useState(null); const [off,setOff] = useState(hwOff());
   const isSA = !!(user && user.role==="super_admin"); const by = (user && user.username) || "App";
-  const load = async()=>{ setErr(""); try{ setM(await sweepMarkers()); }catch(e){ setErr("Could not read the sweep times: "+(e.message||e)); }
+  const [hold,setHold] = useState(null); const [hmsg,setHmsg] = useState("");
+  const load = async()=>{ setErr(""); try{ const m0 = await sweepMarkers(); setM(m0); setHold({ ...(await sweepHoldLoad(m0)) }); }catch(e){ setErr("Could not read the sweep times: "+(e.message||e)); }
     if(isSA){ const { data, error } = await SV_RAW_FROM("app_incident_tbl").select("*").order("id",{ ascending:false }).limit(20); setIncs(error ? false : (data||[])); } };
   useEffect(()=>{ load(); },[]);
+  const flip = async(s, hd)=>{ if(!hd && !confirm("Release “"+s.l+"”?\n\nIt runs at the next sign-in after midnight (or press Run now). It works on today's data, so anything already overdue gets its card / letter / bell on that run.")) return;
+    try{ await sweepHoldSet(s.k, hd, (user && (user.employee_name||user.username)) || by); setHold({ ...SWEEP_HOLD }); setHmsg("✓ "+(hd?"Held: ":"Released: ")+s.l); }catch(e){ setHmsg("✗ Not saved: "+(e.message||e)); } };
   const go = async(s)=>{ const m = (M||{})[s.k];
+    if(sweepHeld(s.k) && !confirm("“"+s.l+"” is held. Run it once now by hand? (It stays held for the night run until you release it.)")) return;
     if(m && m.at && Date.now()-new Date(m.at).getTime() < 30*60000 && !confirm(s.l+" ran "+Math.round((Date.now()-new Date(m.at).getTime())/60000)+" min ago by "+(m.by||"someone")+". Run it again?")) return;
     if(s.heavy && !confirm(s.l+" is heavy (about 3,000 reads). Best outside busy hours. Run now?")) return;
     setRun(r=>({ ...r, [s.k]:"running" })); await sweepClaim(s.k, m && m.at, by, true); const e = await sweepRunOne(s, by, user, true);
@@ -78273,12 +78316,17 @@ function SweepPanel({ user }){
       h("span",{ style:{ fontSize:12.5, color:colors.muted } },"No sweeps in the day. Night jobs run once a day (the first sign-in after midnight carries them); screen jobs run when their screen is opened; work at its trigger happens at once. Run one here if you need it now."),
       h("span",{ style:{ flex:1 } }), h("button",{ "data-svnolock":"1", onClick:load, style:btnSmall },"↻ Refresh times"), h("button",{ onClick:all, style:{ ...btnSmall, fontWeight:700 } },"Run all now")),
     err ? h("div",{ style:{ color:colors.danger, fontSize:12.5 } }, err) : null,
+    hold && (hold.keys||[]).length ? h("div",{ "data-testid":"sweep-held-note", style:{ background:"#fff4d6", border:"1px solid #e6c46b", borderRadius:8, padding:"7px 10px", fontSize:12.5, color:"#6b4a00", margin:"6px 0" } },
+      "⏸ "+hold.keys.length+" night job"+(hold.keys.length>1?"s are":" is")+" held — the night jobs stopped from 29 Nov to 16 Dec 2026, so only the jobs that close and tidy cards run by themselves. "+(isSA ? "Release each one below when you are ready (one a day is gentle on the team)." : "A Super Admin ("+saNamesTxt()+") releases them.")) : null,
+    hmsg ? h("div",{ style:{ fontSize:12.5, color:/^✗/.test(hmsg)?colors.danger:"#166534", margin:"4px 0" } }, hmsg) : null,
     h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff", border:"1px solid "+colors.border } },
       h("thead",null, h("tr",null, ["Job","When","Last run","By","Next","",""].map((x,i)=>h("th",{ key:i, style:{ ...td, background:"#f4f2ea", textAlign:"left", fontSize:12 } }, x)))),
       h("tbody",null, SWEEPS.map(s=>{ const m = (M||{})[s.k] || {}; const at = m.at ? new Date(m.at).getTime() : 0; const w = sweepWhen(s); const next = w==="screen" ? 0 : w==="login" ? (at ? at + 30*60000 : 0) : (at && at >= sweepDayStart() ? sweepDayStart()+864e5 : 0);
-        return h("tr",{ key:s.k }, h("td",{ style:td }, s.l, s.heavy ? h("span",{ style:{ marginLeft:6, fontSize:10.5, background:"#fff4d6", color:"#8a5a00", borderRadius:8, padding:"0 6px" } },"heavy") : null, m.err ? h("div",{ style:{ fontSize:11, color:colors.danger } },"last error: "+m.err) : null),
+        const hd = !!(hold && (hold.keys||[]).includes(s.k));
+        return h("tr",{ key:s.k, style:hd?{ background:"#fffaf0" }:null }, h("td",{ style:td }, s.l, hd ? h("span",{ "data-testid":"sweep-held-"+s.k, style:{ marginLeft:6, fontSize:10.5, background:"#fde2c2", color:"#8a4a00", borderRadius:8, padding:"0 6px", fontWeight:700 } },"⏸ held") : null,
+          isSA && sweepWhen(s)==="night" ? h("button",{ "data-testid":"sweep-flip-"+s.k, onClick:()=>flip(s, !hd), style:{ ...btnSmall, marginLeft:6, fontSize:11, padding:"1px 7px", color:hd?"#166534":"#8a4a00" } }, hd ? "▶ Release" : "⏸ Hold") : null, s.heavy ? h("span",{ style:{ marginLeft:6, fontSize:10.5, background:"#fff4d6", color:"#8a5a00", borderRadius:8, padding:"0 6px" } },"heavy") : null, m.err ? h("div",{ style:{ fontSize:11, color:colors.danger } },"last error: "+m.err) : null),
           h("td",{ style:td }, sweepWhenTxt(s)), h("td",{ style:td }, at ? fmtDMYTime(m.at) : "never"), h("td",{ style:td }, m.by||""),
-          h("td",{ style:td }, w==="screen" ? "on open" : !next || next <= Date.now() ? "next sign-in" : w==="night" ? "after midnight" : new Date(next).toLocaleTimeString("en-IN",{ hour:"2-digit", minute:"2-digit" })),
+          h("td",{ style:td }, hd ? "held" : w==="screen" ? "on open" : !next || next <= Date.now() ? "next sign-in" : w==="night" ? "after midnight" : new Date(next).toLocaleTimeString("en-IN",{ hour:"2-digit", minute:"2-digit" })),
           h("td",{ style:td }, h("button",{ disabled:run[s.k]==="running", onClick:()=>go(s), style:btnSmall }, run[s.k]==="running" ? "Running…" : "Run")),
           h("td",{ style:{ ...td, fontSize:11.5, color:/^✗/.test(run[s.k]||"")?colors.danger:"#166534" } }, run[s.k] && run[s.k]!=="running" ? run[s.k] : "")); }))),
     isSA ? h("div",{ style:{ marginTop:16 } },
