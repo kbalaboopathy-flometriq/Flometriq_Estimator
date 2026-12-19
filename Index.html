@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-19T05:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-19T07:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -20476,10 +20476,26 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       const base0 = baseRefOf(refFilter);
       const { data: allContractRefs } = await pagedRead(()=>sb.from("sale_order_tbl").select("contract_number,quote_reference_number"));
       const existingContract = (allContractRefs||[]).find(r=>baseRefOf(r.quote_reference_number)===base0);
+      let qamdRec = null;   // 2026-12-19T07:30:00Z: post-order amendment
       if(existingContract){
-        alert("This Quote can't be amended — Order Acceptance "+existingContract.contract_number+" has already been created from it. A Quote and its Order Acceptance can't be allowed to drift apart.");
-        setAmendBusy(false);
-        return;
+        const cnsAll = Array.from(new Set((allContractRefs||[]).filter(r=>baseRefOf(r.quote_reference_number)===base0).map(r=>String(r.contract_number))));
+        if(!(await qamdMay(user))){
+          const nm = await qamdNames();
+          alert("This offer can't be amended the normal way — Order Acceptance "+cnsAll.join(", ")+" has already been made from it.\n\nA post-order amendment (an AMENDED OFFER for the client) is made by the Estimation Head post ("+(nm.join(", ")||"nobody holds it")+") or a Super Admin. Ask them.");
+          setAmendBusy(false); return;
+        }
+        const prev = await qamdOfBase(base0);
+        if(prev===null){ alert("Run "+QAMD_SQL+" first."); setAmendBusy(false); return; }
+        const openA = prev.find(x=>x.status==="draft");
+        if(openA){ alert("Amendment "+openA.amend_no+" ("+openA.new_ref+") is still in Draft. Finish it and mark it sent, or delete that revision first."); setAmendBusy(false); return; }
+        const lastRef0 = revisionSiblings.length ? revisionSiblings[revisionSiblings.length-1].ref : refFilter;
+        const { data: st0 } = await sb.from("estimates").select("quote_status").eq("reference_number",lastRef0).limit(1);
+        if(!st0 || !st0[0] || st0[0].quote_status!=="Won"){ alert("The latest revision "+lastRef0+" is "+((st0&&st0[0]&&st0[0].quote_status)||"not Won")+". A post-order amendment is made from the Won revision."); setAmendBusy(false); return; }
+        const what = prompt("POST-ORDER AMENDMENT of "+lastRef0+" (OA "+cnsAll.join(", ")+")\n\nWhat does the client want changed? (goes on the AMENDED OFFER PDF and to production) *","");
+        if(what===null){ setAmendBusy(false); return; }
+        if(String(what).trim().length<3){ alert("Write what the client wants changed."); setAmendBusy(false); return; }
+        let poNo = null; try{ const { data: oc } = await sb.from("quote_outcomes").select("po_number").eq("reference_number",lastRef0).maybeSingle(); poNo = (oc && oc.po_number) || null; }catch(e){}
+        qamdRec = { base_ref:base0, from_ref:lastRef0, contract_numbers:cnsAll, amend_no:prev.length+1, what:String(what).trim(), po_no:poNo };
       }
       const latestRef = revisionSiblings.length ? revisionSiblings[revisionSiblings.length-1].ref : refFilter;
       const nextRevNum = revisionSiblings.length ? (revisionSiblings[revisionSiblings.length-1].revNum+1) : 1;
@@ -20532,6 +20548,11 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       }
 
       await logAudit("CREATE","estimates",newRef,"Amendment: created "+newRef+" as a clone of "+latestRef+" ("+Object.entries(amendAreas).filter(([k,v])=>v).map(([k])=>k).join(", ")+")",user?.username||"unknown",null,{cloned_from:latestRef,areas:amendAreas});
+      if(qamdRec){   // 2026-12-19T07:30:00Z
+        let me0 = ""; try{ me0 = await despMe(user); }catch(e){}
+        const { error: qe } = await sb.from("quote_amend_tbl").insert({ ...qamdRec, new_ref:newRef, status:"draft", made_by:me0||user?.username||"" });
+        if(qe) alert("The revision "+newRef+" was made, but the amendment record was not saved: "+qe.message+(qamdMissing(qe)?" — run "+QAMD_SQL+" first.":""));
+      }
 
       setShowAmendPicker(false);
       await load();
@@ -20540,6 +20561,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       const newPool = (await sb.from("estimates").select("*").eq("reference_number",newRef)).data||[];
       if(newPool.length) openEstimate(newPool[0]);
       if(amendAreas.documents){ await loadQuoteDocuments(newRef); openDocumentsPanel(); }
+      if(qamdRec) alert(newRef+" created — Post-order Amendment "+qamdRec.amend_no+" of "+qamdRec.from_ref+" (Draft).\n\nChange only what the client asked for, preview the PDF (it goes as AMENDED OFFER - AMENDMENT "+qamdRec.amend_no+"), then press 📤 Amended offer sent to the client on the yellow bar — that parks OA "+qamdRec.contract_numbers.join(", ")+" and tells production."); else
       alert(newRef+" created (status: Draft). Ghost-field editing for Header/Commercial Terms/Notes/Datasheet and BOM coloring are the next piece being built — for now, edit this new revision the same way you'd edit any Draft quote."+(amendAreas.documents?" Documents panel is open — update the link/upload a new version for anything that changed, or add new ones.":""));
     } catch(e){
       alert("Amendment failed: "+e.message);
@@ -24971,9 +24993,13 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       // Declared before the cover block because the classic cover puts the
       // revision inside the quote-number box.
       const revMatch = quoteExportRef.match(/-Rev-(\d+)$/);
-      letterhead(isContract ? "ORDER ACCEPTANCE"+(contractInfo && Number(contractInfo.amd_no)>0 ? " - REV "+contractInfo.amd_no : "") : "QUOTATION");   /* 2026-10-31T16:00:00Z: an amended order goes as Rev N */
+      let qaPdf = null; if(!isContract){ try{ qaPdf = await qamdGet(quoteExportRef); }catch(e){} }   // 2026-12-19T07:30:00Z: post-order amendment → AMENDED OFFER
+      letterhead(isContract ? "ORDER ACCEPTANCE"+(contractInfo && Number(contractInfo.amd_no)>0 ? " - REV "+contractInfo.amd_no : "") : (qaPdf ? "AMENDED OFFER - AMENDMENT "+qaPdf.amend_no : "QUOTATION"));   /* 2026-10-31T16:00:00Z: an amended order goes as Rev N */
       let y = classic ? CLASSIC_CONTENT_TOP+6 : 39;
       doc.setFontSize(8.5); doc.setTextColor(...dark);
+      if(qaPdf){ doc.setFont("times","bold"); doc.setTextColor(180,60,20);
+        const qt = doc.splitTextToSize("Amendment "+qaPdf.amend_no+" to our offer "+qaPdf.from_ref+(qaPdf.po_no?", against your PO No. "+qaPdf.po_no:"")+(qaPdf.what?" — "+qaPdf.what:"")+". All other terms and conditions of our offer remain unchanged.", W-24);
+        doc.text(qt, 12, y); y += qt.length*4.5+3; doc.setTextColor(...dark); doc.setFont("times","normal"); }
       // Aligned label:value columns (24 Aug) — VALUE_X is wide enough to
       // fit the longest label on this page ("Contract No. For Future
       // Reference:") so every row's value starts at the same x
@@ -26696,7 +26722,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
         ? {id:"mpore",label:"Reopen POs",icon:"lock-open",color:"#0c447c",onClick:qmpReopen,why:user?.role==="super_admin"?null:"Only the Super Admin can reopen a closed rate contract."}
         : {id:"mpoclose",label:"Close \u2014 no more POs",icon:"lock",color:"#8a5a00",onClick:qmpClose,why:noOpen} ] : []),
       {id:"amend",label:isSO?"Amend Order Acceptance":"Amend quote",icon:"git-branch",color:"#0c447c",
-        onClick:async()=>{ if(isSO){ try{ window.dispatchEvent(new Event("flo-so-amend")); }catch(x){} return; } if(await mayAmendFreely(user, quoteHeaderRow&&quoteHeaderRow.customer_name)) setShowAmendPicker(true); else setShowAmendGate(true); },   // 153: owner, tab FSE / TC, Sales Coordinator, Admins free; others a code
+        onClick:async()=>{ if(isSO){ try{ window.dispatchEvent(new Event("flo-so-amend")); }catch(x){} return; } if(await mayAmendFreely(user, quoteHeaderRow&&quoteHeaderRow.customer_name) || await qamdMay(user)) setShowAmendPicker(true); else setShowAmendGate(true); },   // 2026-12-19T07:30:00Z: Estimation Head post free (post-order amendments)   // 153: owner, tab FSE / TC, Sales Coordinator, Admins free; others a code
         why:noOpen||(isSO?null:(!quoteHeaderRow?"The header is still loading.":null)||(quoteHeaderRow&&quoteHeaderRow.quote_status==="Draft"?"A Draft is edited directly. Amend is for a quote that has left Draft.":null))}
     ]},
     {key:"end",cap:"",row:2,push:true,items:[
@@ -27360,6 +27386,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
           )
         )
       ),
+      !isSO && refFilter ? h(QamdBanner,{ key:"qamd"+refFilter, refFilter, user, onChanged:()=>{ try{ load(); }catch(e){} } }) : null,   // 2026-12-19T07:30:00Z
       h("div",{"data-qsec":"bom",style:{display:"flex",gap:20,flexWrap:"wrap",alignItems:"flex-start"}},
         h("div",{style:{width:300,flexShrink:0,position:"sticky",top:appHeaderHeight+ribbonHeight+12}},
           loading?h("div",{style:{color:colors.mutedLight,fontSize:13}},"Loading…"):
@@ -41271,6 +41298,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"19 Dec 2026", summary:"Built on 2026-12-19T07:30:00Z, on top of 2026-12-19T05:00:00Z. SQL: structure_offer_amendment_2026-12-19.sql. POST-ORDER AMENDMENT OF A WON OFFER: a Won offer whose OA is raised can now get an AMENDED OFFER. Amend quote on it — Estimation Head post (or a Super Admin), no code — asks what the client wants changed and makes the next revision in Draft as Post-order Amendment n; the PDF goes as AMENDED OFFER - AMENDMENT n with a line naming the offer and the PO it amends. 📤 Amended offer sent to the client (yellow bar on the quote): the revision becomes the Won offer (its value replaces the old, counted once), every OA of the offer is PARKED on hold (no PO, no stage move) and the Production Manager and Production In-charge posts are told; the Document Controller is told to apply the client's PO amendment. On the OA a red chip says it is waiting; Amend Order Acceptance… opens with the amended offer's changes filled in (datasheets copied onto the OA, BOM changes for the Technical Head). Saving it releases the park and tells production. Anyone else pressing Amend on such an offer is told who makes post-order amendments." },
   { date:"19 Dec 2026", summary:"Built on 2026-12-19T05:00:00Z, on top of 2026-12-19T04:30:00Z. No SQL. MAIL DONE MOVES OUT EVERYWHERE: when anyone marks a mail Done or Not for action in ✉ Mail, its line is ticked on every card it went to, for everyone. That now includes the line on a working card (e.g. the designer's GAD card), marked \"✓ Done in ✉ Mail by …\". The working card stays open for its other work. Mail cards still close by themselves when all their mail lines are ticked. Give to post still leaves working-card lines alone." },
   { date:"19 Dec 2026", summary:"Built on 2026-12-19T04:30:00Z, on top of 2026-12-19T04:00:00Z. No SQL. YELLOW MAIL CARDS: every card the app makes from incoming mail (contract mail, PO / LOI, quote mail, enquiry, unassigned, bank / admin, and the night job's Mail not seen / PO-LOI late cards) is yellow with the note \"✉ Built automatically from email\" on the board, in My Day and on the open card. Cards already on boards turn yellow too. A person's own card that only got a mail line stays white. An unseen mail still shows the red bar and 👁 Seen on top of the yellow." },
   { date:"19 Dec 2026", summary:"Built on 2026-12-19T04:00:00Z, on top of 2026-12-19T03:30:00Z (junk build). SQL: structure_mail_junk_2026-12-19.sql (Flometriq) + server program gmail-mail updated. JUNK FILTER for live mail: adverts, newsletters, OTPs, tender-alert sites and automatic mails go straight to 🚫 Not for action (marked 🗑 junk filter, with the reason) — no card, no Seen gate. Only mail the app could not tie to a contract, quote, enquiry or customer is ever put aside; finance@ bank alerts are never put aside for being no-reply. In the mail, ↩ Not junk — give it out puts it back as new mail and makes the cards. The sender and subject lists are in grid_settings_tbl (mail_junk)." },
@@ -96494,7 +96522,7 @@ async function amdCanAmend(user, so){
   if(so && so.created_by && so.created_by===user.username) return true;
   try{ const { keys } = await myPostKeys(user); return (keys||[]).includes("doc_controller"); }catch(e){ return false; }
 }
-function SoAmendDialog({ contractInfo, user, onClose, onDone }){
+function SoAmendDialog({ contractInfo, user, onClose, onDone, qamd }){   // 2026-12-19T07:30:00Z: qamd = the amended offer this applies
   const cn = String(contractInfo.contract_number);
   const [S,setS] = useState(null); const [step,setStep] = useState(1); const [tab,setTab] = useState("qty");
   const [h1,setH1] = useState({ ref:"", date:"", link:"", what:"" });
@@ -96509,7 +96537,11 @@ function SoAmendDialog({ contractInfo, user, onClose, onDone }){
     let lots = [], dcs = []; try{ const r1 = await sb.from("so_lot_tbl").select("*").eq("contract_number",cn); lots = (r1.data||[]).filter(l=>l.status!=="Returned"); }catch(e){}
     try{ const r2 = await sb.from("dc_tbl").select("id,status,lot_id,is_test,draft_no,bill_no").eq("contract_number",cn); dcs = (r2.data||[]).filter(d=>d.status!=="Cancelled" && !d.is_test); }catch(e){}
     const prevNew = new Set((L||[]).flatMap(a=>((a.changes||{}).new_sl)||[]).map(Number));
-    setS({ so, ests:ests||[], terms:(t||[])[0]||{}, L, lots, dcs, prevNew, missing: L===null });
+    let qd = null; if(qamd){ try{ qd = await qamdDiff(qamd); }catch(e){ qd = { rows:[], dsNew:[], err:String(e) }; }
+      setH1(x=>({ ...x, what: x.what || ("Amended offer "+qamd.new_ref+" (Amendment "+qamd.amend_no+" of "+qamd.from_ref+")"+(qamd.what?": "+qamd.what:"")) }));
+      const it = {}; (qd.rows||[]).forEach(r=>{ if(r.desc && r.desc.to && (ests||[]).some(e=>Number(e.item_sl_no)===r.sl && String(e.description||"")!==String(r.desc.to))) it[r.sl] = { desc:r.desc.to, note:"amended offer "+qamd.new_ref }; });
+      if(Object.keys(it).length) setItem(x=>({ ...it, ...x })); }
+    setS({ so, ests:ests||[], terms:(t||[])[0]||{}, L, lots, dcs, prevNew, missing: L===null, qd });
   })(); },[cn]);
   if(!S) return h(OsModal,{ title:"Amend Order Acceptance "+cn, onClose }, h("div",{style:{color:colors.muted}},"Reading the Order Acceptance…"));
   if(S.missing) return h(OsModal,{ title:"Amend Order Acceptance "+cn, onClose }, h("div",{style:{color:colors.danger}},"Run "+AMD_SQL+" first (both companies)."));
@@ -96521,6 +96553,8 @@ function SoAmendDialog({ contractInfo, user, onClose, onDone }){
   const lotsOf = (sl)=> S.lots.filter(l=>!l.shipped_at && (l.lines||[]).some(x=>Number(x.sl)===Number(sl)));
   // what this amendment changes
   const ch = [];
+  if(qamd && S.qd) (S.qd.rows||[]).filter(r=>r.ds.length || r.lines || r.fields.some(f=>!/description|price|rate|value|amount|qty|quantity/i.test(f))).filter(r=>S.ests.some(e=>Number(e.item_sl_no)===r.sl)).forEach(r=>{
+    ch.push({ k:"spec", sl:r.sl, th:true, txt:"Sl "+r.sl+" as per amended offer "+qamd.new_ref+": "+qamdRowTxt(r)+(r.ds.length?" (datasheet copied onto the OA)":"")+(r.lines?" — correct the OA BOM to match":"") }); });   // 2026-12-19T07:30:00Z
   Object.entries(qty).forEach(([sl,v])=>{ const e = S.ests.find(x=>Number(x.item_sl_no)===Number(sl)); ch.push({ k:"qty", sl:Number(sl), from:eff(e), to:Number(v), th:true, txt:"Sl "+sl+" qty "+eff(e)+" → "+v }); });
   Object.keys(newSl).filter(k=>newSl[k]).forEach(sl=>{ const e = S.ests.find(x=>Number(x.item_sl_no)===Number(sl)); ch.push({ k:"new", sl:Number(sl), th:true, acc:true, txt:"New Sl "+sl+": "+((e&&e.description)||(e&&e.model)||"")+" × "+eff(e||{})+(poP(e)?" @ "+poP(e)+" "+cur:"") }); });
   Object.entries(price).forEach(([sl,v])=>{ const e = S.ests.find(x=>Number(x.item_sl_no)===Number(sl)); ch.push({ k:"price", sl:Number(sl), from:poP(e), to:Number(v), acc:true, txt:"Sl "+sl+" unit price "+(poP(e)??"—")+" → "+v+" "+cur+" (everything not yet invoiced)" }); });
@@ -96579,6 +96613,8 @@ function SoAmendDialog({ contractInfo, user, onClose, onDone }){
       if(needTh) await notifyPeople(postHolders("technical_head"), "Order Acceptance "+cn+" — Amendment "+no+": "+ch.filter(c=>c.th).map(c=>c.txt).join("; ")+". Technical approval needed.", "so_amend",
         { kind:"act", open:{ contract:cn }, target:'[data-testid="amd-th-approve"]', group:"amdth:"+A.id, help:{ btn:"Open the Order Acceptance", what:"Amendment "+no+" — technical approval", do:["Check the changes (BOM, items, quantities).","Correct the Order Acceptance BOM if needed (✎ Edit BOM).","Press Approve Amendment "+no+"."] } });
       await logAudit("UPDATE","sale_order_tbl",cn,"Amendment "+no+" ("+h1.ref.trim()+" dt "+h1.date+"): "+ch.map(c=>c.txt).join("; ")+(needAcc?" · Accounts to re-approve":"")+(needTh?" · Technical Head to approve":""),by,S.so,rec);
+      let qRel = ""; if(qamd){ try{ qRel = await qamdApplyToOa(qamd, cn, no, S.qd, user, h1.ref.trim()); }catch(e){ qRel = String(e.message||e); } }   // 2026-12-19T07:30:00Z: datasheets, park released, production told
+      if(qamd) alert("Amended offer "+qamd.new_ref+" applied to OA "+cn+" as Amendment "+no+"."+(qRel?"\n\nThe park was NOT released: "+qRel+" — release it on the Order Status board.":"\n\nThe OA is released from the park and production is told."));
       setBusy(false); alert("Amendment "+no+" saved."+(needAcc||needTh ? "\n\nWaiting for "+[needAcc?"Accounts (Commercial Terms)":"", needTh?"the Technical Head":""].filter(Boolean).join(" and ")+". Until then the Order Acceptance prints DRAFT; the O.A then goes as Rev "+no+"." : "")); onDone && onDone();
     }catch(e){ setBusy(false); setErr("Stopped: "+(e.message||e)); }
   };
@@ -96619,6 +96655,10 @@ function SoAmendDialog({ contractInfo, user, onClose, onDone }){
   return h(OsModal,{ title:"Amend Order Acceptance "+cn+" — Amendment "+no, sub:(S.so&&S.so.customer_name?S.so.customer_name+" · ":"")+"Client PO "+(((S.ests[0]||{}).po_number)||"—")+(S.L.length?" · last: Amendment "+S.L[S.L.length-1].amd_no:""), onClose, width:1000 },
     h("div",{style:{display:"flex",gap:6,margin:"0 0 10px"}}, ["1 · Client's amendment","2 · What changes","3 · Check and save"].map((t,i)=>h("span",{key:i,style:{fontSize:11.5,padding:"3px 10px",borderRadius:12,background:step===i+1?colors.dark:"#eeece4",color:step===i+1?"#fff":colors.muted}},t))),
     step===1 ? h("div",null,
+      qamd ? h("div",{ "data-testid":"qamd-dlg-info", style:{ background:"#fff4d6", border:"1px solid #e0b84a", borderRadius:6, padding:"7px 10px", fontSize:12, marginBottom:8, lineHeight:1.5 } },
+        h("b",null,"From amended offer "+qamd.new_ref+" (Amendment "+qamd.amend_no+" of "+qamd.from_ref+")"), qamd.what ? " — “"+qamd.what+"”" : "",
+        h("div",null, (S.qd && S.qd.rows && S.qd.rows.length) ? S.qd.rows.map(r=>"Sl "+r.sl+": "+qamdRowTxt(r)).join(" · ") : "No differences found against "+qamd.from_ref+"."),
+        h("div",{style:{color:colors.muted}},"Give the client's PO amendment below. Datasheet / BOM changes are filled in; enter a changed quantity or price in their tabs. Saving releases the OA from the park and tells production.")) : null,
       h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(200px,1fr))",gap:8}},
         h("label",{style:{fontSize:11.5,color:colors.muted,display:"flex",flexDirection:"column",gap:3}},"Amendment no. (given by the app)", h("input",{value:"Amendment "+no,disabled:true,style:{...inputStyle,padding:"5px 7px"}})),
         h("label",{style:{fontSize:11.5,color:colors.muted,display:"flex",flexDirection:"column",gap:3}},"Client's amendment ref *", h("input",{"data-testid":"amd-ref",value:h1.ref,onChange:e=>setH1(x=>({...x,ref:e.target.value})),placeholder:"e.g. PO-77 Amd 1",style:{...inputStyle,padding:"5px 7px"}})),
@@ -96645,10 +96685,126 @@ function SoAmendDialog({ contractInfo, user, onClose, onDone }){
         : h("button",{"data-testid":"amd-save",onClick:save,disabled:busy,style:btnPrimary},busy?"Saving…":"Save Amendment "+no)));
 }
 // The button, the list and the Technical Head's approval on the Order Acceptance
+// ===== 2026-12-19T07:30:00Z: POST-ORDER AMENDMENT OF A WON OFFER =====
+// A Won offer whose OA is raised can't be revised the normal way. The Estimation Head post (or a Super Admin) — no code — makes a
+// post-order amendment revision; it starts in Draft, is edited as usual, and the PDF goes as "AMENDED OFFER - AMENDMENT n".
+// 📤 Amended offer sent: the revision becomes the Won offer (its value replaces the old one), every OA of the offer is PARKED (on hold,
+// no PO / no stage move) and the production team is told. The client's PO amendment is then applied on the OA with Amend Order
+// Acceptance… — the changes come filled in from the amended offer; saving it releases the park and tells production.
+const QAMD_SQL = "structure_offer_amendment_2026-12-19.sql";
+const QAMD_POSTS = ["estimation_head"];
+const QAMD_PROD_POSTS = ["production_manager","production_incharge"];
+const qamdMay = (user)=> ohHasPost(user, QAMD_POSTS);   // Super Admins too
+async function qamdNames(){ await loadPostPeople(); return Array.from(new Set(QAMD_POSTS.flatMap(k=>postHolders(k)).filter(Boolean))); }
+const qamdMissing = (e)=> /quote_amend_tbl|relation|schema cache|does not exist/i.test(String((e&&e.message)||e||""));
+async function qamdGet(ref){ try{ const r = await sb.from("quote_amend_tbl").select("*").eq("new_ref",String(ref)).maybeSingle(); return r.error ? null : r.data; }catch(e){ return null; } }
+async function qamdOfBase(base){ try{ const r = await sb.from("quote_amend_tbl").select("*").eq("base_ref",String(base)).order("amend_no"); return r.error ? (qamdMissing(r.error)?null:[]) : (r.data||[]); }catch(e){ return []; } }
+async function qamdSentOfCn(cn){ try{ const r = await sb.from("quote_amend_tbl").select("*").eq("status","sent").contains("contract_numbers",[String(cn)]).order("amend_no"); return r.error ? [] : (r.data||[]).filter(a=>!(a.applied_cns||[]).map(String).includes(String(cn))); }catch(e){ return []; } }
+async function qamdTell(posts, text, group, open){ try{ const to = await ohNamesOf(posts); if(to.length) await notifyPeople(to, text, "order_status", { kind:"open", open:open||{ tab:"order_board" }, group }); }catch(e){} }
+const qamdStrip = (r, drop)=>{ const c = { ...(r||{}) }; ["id","reference_number","quote_status","created_at","updated_at",...(drop||[])].forEach(k=>{ delete c[k]; }); return c; };
+const qamdSame = (a, b)=> JSON.stringify(a)===JSON.stringify(b);
+// what the amended offer changed against the revision it amends, Sl No by Sl No
+async function qamdDiff(a){
+  const [e1,e2,d1,d2,l1,l2] = await Promise.all([
+    sb.from("estimates").select("*").eq("reference_number",a.from_ref), sb.from("estimates").select("*").eq("reference_number",a.new_ref),
+    sb.from("datasheets").select("*").eq("reference_number",a.from_ref), sb.from("datasheets").select("*").eq("reference_number",a.new_ref),
+    sb.from("estimate_lines").select("*").eq("reference_number",a.from_ref), sb.from("estimate_lines").select("*").eq("reference_number",a.new_ref) ]);
+  const E1 = e1.data||[], E2 = e2.data||[], D1 = d1.data||[], D2 = d2.data||[], L1 = l1.data||[], L2 = l2.data||[];
+  const sls = Array.from(new Set([...E1,...E2].map(e=>Number(e.item_sl_no)))).sort((x,y)=>x-y);
+  const lineKey = (rows, est)=> est ? rows.filter(l=>String(l.estimate_id)===String(est.id)).map(l=>qamdStrip(l,["estimate_id"])).map(x=>JSON.stringify(x)).sort() : [];
+  const rows = []; const dsNew = [];
+  for(const sl of sls){
+    const a1 = E1.find(e=>Number(e.item_sl_no)===sl), a2 = E2.find(e=>Number(e.item_sl_no)===sl);
+    if(!a2) continue;
+    const fields = a1 ? Object.keys(qamdStrip(a2)).filter(k=>!qamdSame(a1[k], a2[k])) : ["new Sl No"];
+    const tks = Array.from(new Set([...D1,...D2].filter(d=>Number(d.item_sl_no)===sl).map(d=>d.template_key)));
+    const ds = tks.filter(tk=>{ const x = D1.find(d=>Number(d.item_sl_no)===sl && d.template_key===tk), y = D2.find(d=>Number(d.item_sl_no)===sl && d.template_key===tk);
+      return y && (!x || !qamdSame(x.field_values, y.field_values) || !qamdSame(x.overrides, y.overrides)); });
+    ds.forEach(tk=>{ const y = D2.find(d=>Number(d.item_sl_no)===sl && d.template_key===tk); if(y) dsNew.push(y); });
+    const lines = !qamdSame(lineKey(L1,a1), lineKey(L2,a2));
+    if(!fields.length && !ds.length && !lines) continue;
+    rows.push({ sl, fields, ds, lines, desc: a1 && a2 && String(a1.description||"")!==String(a2.description||"") ? { from:a1.description||"", to:a2.description||"" } : null,
+      price: fields.some(f=>/price|rate|value|amount/i.test(f)), qty: fields.some(f=>/qty|quantity/i.test(f)) });
+  }
+  return { rows, dsNew };
+}
+const qamdRowTxt = (r)=> [r.ds.length?"datasheet":"", r.lines?"BOM lines":"", r.desc?"description":"", r.qty?"quantity":"", r.price?"price":"",
+  (!r.ds.length && !r.lines && !r.desc && !r.qty && !r.price) ? "other details" : ""].filter(Boolean).join(", ");
+// 📤 sent: the revision becomes the Won offer, the OA(s) parked, production told
+async function qamdSend(a, user){
+  let me = ""; try{ me = await despMe(user); }catch(e){} me = me || user?.username || "";
+  const st = await updateQuoteStatusForQuote(a.new_ref, "Won", user?.username||me, "Amended offer sent", "Amendment "+a.amend_no+" of "+a.from_ref);
+  if(st && (st.blocked || st.error)) return "Not sent — "+(st.error ? (st.error.message||String(st.error)) : st.reason==="price_not_validated" ? "the price is not validated yet (validate it on the quote first)" : st.reason==="description_missing" ? "a description is missing on the quote" : st.reason==="extra_price_needed" ? "answer the Extra Price question first" : "the stage did not move")+".";
+  try{ const { data: o0 } = await sb.from("quote_outcomes").select("*").eq("reference_number",a.new_ref).maybeSingle();
+    if(!o0){ const { data: o1 } = await sb.from("quote_outcomes").select("*").eq("reference_number",a.from_ref).maybeSingle();
+      if(o1){ const c = { ...o1 }; delete c.id; c.reference_number = a.new_ref; c.updated_by = user?.username||me; c.updated_at = new Date().toISOString(); await sb.from("quote_outcomes").insert(c); } } }catch(e){}
+  const now = new Date().toISOString();
+  const { error } = await sb.from("quote_amend_tbl").update({ status:"sent", sent_by:me, sent_at:now }).eq("id",a.id).eq("status","draft");
+  if(error) return error.message;
+  const reasons = await ohReasons(true); const rs = (reasons||[]).find(r=>r.key==="client_change") || (reasons||[])[0] || { key:"client_change", label:"Client change", clock_pause:false };
+  const parked = [];
+  for(const cn of (a.contract_numbers||[]).map(String)){
+    const err = await ohPut({ cn, reason:rs, note:"Amended offer "+a.new_ref+" (Amendment "+a.amend_no+" of "+a.from_ref+") sent to the client"+(a.what?" — "+a.what:"")+". Parked until the client's PO amendment is applied on the OA.", price:"unknown", review:wdAdd(ohToday(),7), releaseTo:null, user, M:null, auto:{ why:"amended offer "+a.new_ref+" sent by "+me } });
+    parked.push(err ? cn+" — "+err : cn+" parked");
+  }
+  const cns = (a.contract_numbers||[]).join(", ");
+  await qamdTell(QAMD_PROD_POSTS, "⏸ OA "+cns+" PARKED — amended offer "+a.new_ref+" sent to the client"+(a.what?" ("+a.what+")":"")+". Hold the work on it until the client's PO amendment is applied.", "qamd:"+a.id);
+  await qamdTell(["doc_controller"], "📝 Amended offer "+a.new_ref+" sent for OA "+cns+". When the client's PO amendment comes, open the OA › Amend Order Acceptance… — the changes come filled in from the amended offer.", "qamddc:"+a.id, (a.contract_numbers||[]).length ? { contract:String(a.contract_numbers[0]) } : null);
+  try{ await logAudit("UPDATE","quote_amend_tbl",a.new_ref,"Amended offer sent (Amendment "+a.amend_no+" of "+a.from_ref+") · "+parked.join("; "),user?.username||me,null,null); }catch(e){}
+  return { ok:true, parked };
+}
+// the client's PO amendment saved on the OA: the amended offer's datasheets go onto the OA, the park is released, production told
+async function qamdApplyToOa(a, cn, amdNo, qd, user, clientRef){
+  let me = ""; try{ me = await despMe(user); }catch(e){} me = me || user?.username || ""; const out = [];
+  for(const y of ((qd && qd.dsNew)||[])){
+    try{ const { data: ex } = await sb.from("datasheets").select("id").eq("reference_number",cn).eq("item_sl_no",y.item_sl_no).eq("template_key",y.template_key).maybeSingle();
+      const { data: has } = await sb.from("estimates").select("id").eq("reference_number",cn).eq("item_sl_no",y.item_sl_no).limit(1);
+      if(!(has||[]).length) continue;   // that Sl No is not on this OA
+      const r = ex ? await sb.from("datasheets").update({ field_values:y.field_values, overrides:y.overrides }).eq("id",ex.id)
+                   : await sb.from("datasheets").insert({ ...qamdStrip(y), reference_number:cn, item_sl_no:y.item_sl_no });
+      if(!r.error) out.push("Sl "+y.item_sl_no+" datasheet"); }catch(e){}
+  }
+  const now = new Date().toISOString(); const applied = Array.from(new Set([...(a.applied_cns||[]).map(String), String(cn)]));
+  const all = (a.contract_numbers||[]).map(String).every(c=>applied.includes(c));
+  try{ await sb.from("quote_amend_tbl").update({ applied_cns:applied, applied_by:me, applied_at:now, ...(all?{ status:"applied" }:{}), so_amd:{ ...(a.so_amd||{}), [cn]:amdNo } }).eq("id",a.id); }catch(e){}
+  let rel = ""; try{ const g = await ohGet(cn); if(g.row && String(g.row.note||"").includes(a.new_ref)) rel = await ohRelease({ h0:g.row, why:"Client's PO amendment "+clientRef+" applied as Amendment "+amdNo+" (amended offer "+a.new_ref+")", to:null, keep:true, newDate:null, priceOut:null, user, auto:true }); }catch(e){ rel = String(e); }
+  await qamdTell(QAMD_PROD_POSTS, "▶ OA "+cn+" RESUMED — the client's PO amendment "+clientRef+" is applied as Amendment "+amdNo+" (amended offer "+a.new_ref+(a.what?": "+a.what:"")+"). Work to the amended OA.", "qamdrel:"+a.id+":"+cn, { contract:String(cn) });
+  try{ await logAudit("UPDATE","quote_amend_tbl",a.new_ref,"Applied to OA "+cn+" as Amendment "+amdNo+(out.length?" · "+out.join(", "):"")+(rel?" · release: "+rel:" · released from the park"),user?.username||me,null,null); }catch(e){}
+  return rel;
+}
+// banner on the quote screen of a post-order amendment revision
+function QamdBanner({ refFilter, user, onChanged }){
+  const [a,setA] = useState(undefined); const [may,setMay] = useState(false); const [busy,setBusy] = useState(false); const [msg,setMsg] = useState("");
+  const load = async()=>{ setA(await qamdGet(refFilter)); };
+  useEffect(()=>{ let on = true; setMsg(""); (async()=>{ const x = await qamdGet(refFilter); if(on) setA(x); const m = await qamdMay(user); if(on) setMay(m); })(); return ()=>{ on = false; }; },[refFilter, user && user.username]);
+  if(!a) return null;
+  const cns = (a.contract_numbers||[]).join(", ");
+  const send = async()=>{
+    if(!confirm("Mark Amendment "+a.amend_no+" ("+a.new_ref+") as SENT to the client?\n\n• "+a.new_ref+" becomes the Won offer — its value replaces "+a.from_ref+"'s (counted once).\n• OA "+cns+" is PARKED (on hold): no PO, no stage move, until the client's PO amendment is applied on the OA.\n• The Production Manager and Production In-charge posts are told now.")) return;
+    setBusy(true); setMsg("");
+    try{ const r = await qamdSend(a, user); if(typeof r==="string"){ setMsg("✗ "+r); setBusy(false); return; }
+      setMsg("✓ Sent. "+r.parked.join(" · ")+". Production told."); await load(); onChanged && onChanged(); }
+    catch(e){ setMsg("✗ "+(e.message||e)); }
+    setBusy(false);
+  };
+  const box = { display:"flex", gap:10, alignItems:"center", flexWrap:"wrap", padding:"8px 12px", borderRadius:8, marginBottom:10, fontSize:12.5,
+    background:a.status==="draft"?"#fff4d6":a.status==="sent"?"#fdecea":"#e4f3ed", border:"1px solid "+(a.status==="draft"?"#e0b84a":a.status==="sent"?"#e8a9a3":"#9fd3bf") };
+  return h("div",{ "data-testid":"qamd-banner", style:box },
+    h("b",null,"📝 Post-order Amendment "+a.amend_no+" of "+a.from_ref),
+    h("span",null,"OA "+cns+(a.what?" · “"+a.what+"”":"")),
+    a.status==="draft" ? h("span",{style:{color:"#854f0b"}},"Edit what the client changed, preview the PDF (it goes as AMENDED OFFER), then mark it sent.") : null,
+    a.status==="sent" ? h("span",{style:{color:"#a3312a"}},"Sent "+fmtDMY(a.sent_at)+" by "+(a.sent_by||"")+" · OA parked · waiting for the client's PO amendment (apply it on the OA with Amend Order Acceptance…)"+((a.applied_cns||[]).length?" · applied on "+a.applied_cns.join(", "):"")) : null,
+    a.status==="applied" ? h("span",{style:{color:"#0f6b4f"}},"✓ Applied to OA "+cns+" on "+fmtDMY(a.applied_at)+" by "+(a.applied_by||"")) : null,
+    a.status==="draft" && may ? h("button",{ "data-testid":"qamd-send", disabled:busy, onClick:send, style:{ ...btnSmall, marginLeft:"auto", background:"#0c447c", color:"#fff", borderColor:"#0c447c", fontWeight:700 } }, busy?"Working…":"📤 Amended offer sent to the client") : null,
+    a.status==="draft" && !may ? h("span",{style:{marginLeft:"auto",fontSize:11.5,color:colors.muted}},"The Estimation Head post marks it sent.") : null,
+    msg ? h("div",{ style:{ flexBasis:"100%", color:/^✗/.test(msg)?colors.danger:"#085041" } }, msg) : null);
+}
+
 function SoAmendChip({ contractInfo, user, onChanged }){
   const cn = contractInfo && contractInfo.contract_number ? String(contractInfo.contract_number) : "";
   const [L,setL] = useState(null); const [can,setCan] = useState(false); const [isTh,setIsTh] = useState(false); const [open,setOpen] = useState(false); const [list,setList] = useState(false);
-  const load = async()=>{ if(!cn) return; setL(await amdList(cn)); };
+  const [qa,setQa] = useState([]);   // 2026-12-19T07:30:00Z: amended offers sent, waiting for the client's PO amendment
+  const load = async()=>{ if(!cn) return; setL(await amdList(cn)); setQa(await qamdSentOfCn(cn)); };
   useEffect(()=>{ let on = true; load(); amdCanAmend(user, contractInfo).then(v=>{ if(on) setCan(v); });
     (async()=>{ try{ const { keys } = await myPostKeys(user); if(on) setIsTh(user?.role==="super_admin" || (keys||[]).includes("technical_head")); }catch(e){} })(); return ()=>{ on = false; }; },[cn, user && user.username, contractInfo && contractInfo.commercial_approved_at]);
   useEffect(()=>{ const f = ()=>{ if(!can){ alert("Amending this Order Acceptance is for the person who made it, the Document Controller and Super Admins."); return; } const lt = (L||[]).length ? L[L.length-1] : null; const ww = amdWaiting(lt, contractInfo); if(ww.any){ alert("Amendment "+lt.amd_no+" is still waiting for approval. Finish it first."); return; } if(/cancel/i.test(contractInfo.status||"")){ alert("This Order Acceptance is cancelled."); return; } setOpen(true); }; window.addEventListener("flo-so-amend", f); return ()=>window.removeEventListener("flo-so-amend", f); });
@@ -96669,8 +96825,9 @@ function SoAmendChip({ contractInfo, user, onChanged }){
     last ? h("button",{"data-testid":"amd-list",onClick:()=>setList(true),title:"The amendments of this Order Acceptance",style:{...btnSmall,fontSize:11,padding:"3px 9px",background:w.any?"#fff4d6":"#e6f1fb",color:w.any?"#854f0b":"#0c447c",borderColor:w.any?"#e0b84a":"#9cc3e8",fontWeight:700}},
       "Amendment "+last.amd_no+(w.any ? " — waiting: "+[w.acc?"Accounts":"", w.th?"Technical Head":""].filter(Boolean).join(", ") : " ✓")) : null,
     last && w.th && isTh ? h("button",{"data-testid":"amd-th-approve",onClick:thApprove,style:{...btnSmall,fontSize:11,padding:"3px 9px",background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c",fontWeight:700}},"Approve Amendment "+last.amd_no) : null,
+    qa.length ? h("span",{"data-testid":"qamd-oa-chip",title:"Parked: the amended offer went to the client — apply the client's PO amendment with Amend Order Acceptance…",style:{fontSize:11,fontWeight:700,borderRadius:9,padding:"2px 9px",background:"#fdecea",color:"#a3312a",border:"1px solid #e8a9a3"}},"⏸ Amended offer "+qa[0].new_ref+" sent — waiting for the client's PO amendment") : null,
     can && !isCx ? h("button",{"data-testid":"so-amend",onClick:start,title:"The client amended the PO",style:{...btnSmall,fontSize:11,padding:"3px 9px",color:"#0c447c",borderColor:"#0c447c"}},"Amend Order Acceptance…") : null,
-    open ? h(SoAmendDialog,{ contractInfo, user, onClose:()=>setOpen(false), onDone:async()=>{ setOpen(false); await load(); onChanged && onChanged(); } }) : null,
+    open ? h(SoAmendDialog,{ contractInfo, user, qamd:qa[0]||null, onClose:()=>setOpen(false), onDone:async()=>{ setOpen(false); await load(); onChanged && onChanged(); } }) : null,
     list ? h(OsModal,{ title:"Amendments — "+cn, onClose:()=>setList(false), width:900 },
       L.slice().reverse().map(a=>{ const ww = amdWaiting(a, a===last ? contractInfo : { commercial_approved_by:"x", commercial_approved_at:"9999-12-31" });
         return h("div",{key:a.id,style:{border:"1px solid "+colors.border,borderRadius:8,padding:"8px 12px",marginBottom:8}},
@@ -96861,15 +97018,15 @@ function ohWhere(cn, M, D){
   return { k:null, label:"", prod:false };
 }
 // put on hold — returns '' or the error
-async function ohPut({ cn, reason, note, price, review, releaseTo, user, M }){
+async function ohPut({ cn, reason, note, price, review, releaseTo, user, M, auto }){   // 2026-12-19T07:30:00Z: auto = parked by an amended offer (no code)
   cn = String(cn||"").trim();
   if(!cn) return "Pick the contract.";
   if(!reason) return "Pick the reason.";
   if(String(note||"").trim().length<3) return "Write what has happened (it stays on the card and its history).";
   if(!review || review<=ohToday()) return "Give a review date after today.";
-  if(!(await ohMayPut(user))){ noPermission("put an order on hold",{ posts:OH_PUT_POSTS, roles:["super_admin"] }); return "Only the Technical Head or VP Projects post (or a Super Admin) puts an order on hold."; }
+  if(!auto && !(await ohMayPut(user))){ noPermission("put an order on hold",{ posts:OH_PUT_POSTS, roles:["super_admin"] }); return "Only the Technical Head or VP Projects post (or a Super Admin) puts an order on hold."; }
   const ex = await ohGet(cn); if(ex.missing) return "Run "+OH_SQL+" first (both companies)."; if(ex.err) return ex.err; if(ex.row) return cn+" is already on hold.";
-  const code = await ndAskCode("order_hold", cn, "Put "+cn+" ON HOLD — "+reason.label+": "+String(note).trim(), user); if(!code) return "Not put on hold (no Order hold code).";
+  const code = auto ? { by:"no code — "+(auto.why||"amended offer sent") } : await ndAskCode("order_hold", cn, "Put "+cn+" ON HOLD — "+reason.label+": "+String(note).trim(), user); if(!code) return "Not put on hold (no Order hold code).";
   let me = ""; try{ me = await despMe(user); }catch(e){} me = me || user?.username || "";
   const w = ohWhere(cn, M || await ospLoad().catch(()=>null), null);
   let dv = null; try{ await delEffCheck(); const r = await delQ().select("contract_number,delivery_date,delivery_state").eq("contract_number",cn).maybeSingle(); dv = r && r.data; }catch(e){}
@@ -96889,12 +97046,12 @@ async function ohPut({ cn, reason, note, price, review, releaseTo, user, M }){
   return "";
 }
 // release — returns '' or the error
-async function ohRelease({ h0, why, to, keep, newDate, priceOut, user }){
+async function ohRelease({ h0, why, to, keep, newDate, priceOut, user, auto }){   // 2026-12-19T07:30:00Z: auto = the amendment was applied
   const cn = String(h0.contract_number);
   if(String(why||"").trim().length<3) return "Write why it is released.";
   if(!keep && !newDate) return "Give the changed delivery date, or keep the current commitment.";
   if(h0.price_impact==="yes" && !priceOut) return "Say what happened to the price.";
-  if(!(await ohMayRelease(user))){ noPermission("release the hold",{ posts:OH_REL_POSTS, roles:["super_admin"] }); return "Only the Sales Head, Technical Head or VP Projects post (or a Super Admin) releases a hold."; }
+  if(!auto && !(await ohMayRelease(user))){ noPermission("release the hold",{ posts:OH_REL_POSTS, roles:["super_admin"] }); return "Only the Sales Head, Technical Head or VP Projects post (or a Super Admin) releases a hold."; }
   let me = ""; try{ me = await despMe(user); }catch(e){} me = me || user?.username || "";
   const now = new Date().toISOString(); const today = ohToday();
   const delTxt = keep ? (h0.delivery_at_hold ? "kept the commitment "+fmtDMY(h0.delivery_at_hold) : "delivery unchanged") : "new delivery date "+fmtDMY(newDate);
