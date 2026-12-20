@@ -7412,6 +7412,7 @@ function MasterEditorInner({ tableKey, user }) {
   const [ef,setEf]=useState({ name:"", department:"", designation:"", status:"" });   // 261: Employees filters
   const [empNext,setEmpNext]=useState("");   // 261: the code a new employee will get, shown greyed
   const [addDraft,setAddDraft]=useState({});
+  useEffect(()=>{ if(tableKey!=="material_rates") return; const take=()=>{ const pf=window.__mrPrefill; if(!pf) return; window.__mrPrefill=null; setAdding(true); setAddDraft({material_shape:pf.material_shape||"", material_spec:pf.material_spec||"", material_grade:pf.material_grade||"", uom:pf.uom||""}); }; take(); window.addEventListener("mr-prefill",take); return ()=>window.removeEventListener("mr-prefill",take); },[tableKey]);   // 2026-12-21T01:00:00Z: "+ Add a rate" from the estimator opens the New rate form filled
   const [page,setPage]=useState(0); const pageSize=50;
   const [cascadeOptions,setCascadeOptions]=useState({}); // col -> options[]
 
@@ -8142,6 +8143,7 @@ function MasterEditorInner({ tableKey, user }) {
     const summary = tableDef.columns.slice(0,3).map(c=>payload[c]).filter(Boolean).join(" — ");
     await logAudit("CREATE", tableKey, data?.id, summary, user?.username||"unknown", null, payload);
     if(tableKey==="employee_tbl" && data){ orgOnNewEmployee(data, user); }   // 229: the organisation chart gets a revision to place them
+    if(["material_rates","material_spec","grade_tbl","materials_shape","uom_tbl"].includes(tableKey)){ try{ window.dispatchEvent(new CustomEvent("masters-changed",{detail:{table:tableKey}})); }catch(e){} }   // 2026-12-21T01:00:00Z: estimator pickers follow at once
     setAdding(false); setAddDraft({}); load();
   };
 
@@ -9188,6 +9190,55 @@ function UsersEditor({ user }) {
   );
 }
 
+// 2026-12-21T01:00:00Z: the customer's grade is not in the MOC list (no rate for this spec + grade yet) — say so and show the way,
+// never leave the estimator to guess. Opens Purchase › Material rates with the New rate form filled; the list here follows at once.
+function MocGradeMissing({ shape, spec, uom, hasOptions }){
+  const [open,setOpen] = React.useState(false);
+  const go = ()=>{ window.__mrPrefill = { material_shape:shape||"", material_spec:spec||"", uom:uom||"" }; appOpenTab("material_rates"); setTimeout(()=>{ try{ window.dispatchEvent(new Event("mr-prefill")); }catch(e){} },300); };
+  return h("div",{style:{fontSize:10.5,color:"#7a5000"}},
+    !open ? h("button",{type:"button",onClick:()=>setOpen(true),style:{background:"none",border:"none",padding:0,color:"#0c447c",cursor:"pointer",fontSize:10.5,textDecoration:"underline",fontFamily:"inherit"}},hasOptions?"Customer's grade not in this list?":"No rates for this spec — what to do?")
+    : h("div",{style:{background:"#fff8e1",border:"1px solid #f0c060",borderRadius:5,padding:"6px 8px",lineHeight:1.45}},
+        "Only grades that already have a rate for ",h("b",null,spec||shape)," are listed. Never pick a lower grade than the customer asked for. ",
+        "Add the rate first: Purchase › Material rates › New rate (Technical Head or a Super Admin), then come back — this list refreshes by itself. ",
+        "If you don't know the rate, ask the Purchase Manager for it.",
+        h("div",{style:{marginTop:5,display:"flex",gap:6}},
+          h("button",{type:"button",onClick:go,style:{...btnSmall,fontSize:10.5,padding:"3px 8px"}},"+ Add a rate for "+(shape||"this shape")),
+          h("button",{type:"button",onClick:()=>setOpen(false),style:{...btnSmall,fontSize:10.5,padding:"3px 8px"}},"Close"))));
+}
+// 2026-12-21T01:00:00Z: ONE FORMAT for every Sl No description in a quote (the summary page lists them one under another).
+// Built from the Sl No's own BOM (grades) and datasheet (line size, ends, cover, certificate) — the same recipe for every line:
+//   <Item> <size>NB Class <n>, <ends>, <cover>. <Part(s)>: <grade> (<spec>). … EN 10204 3.1 MTC.
+function qTitleItem(t){ const w = String(t||"").trim().split(/\s+/).filter(Boolean).map(x=>/^[a-z]/.test(x)?x.charAt(0).toUpperCase()+x.slice(1):x);
+  if(w.length){ const L=w[w.length-1]; if(/[^s]s$/i.test(L)) w[w.length-1]=L.slice(0,-1); } return w.join(" "); }
+function qEndsText(v, model){ v = String(v||"").trim();
+  if(!v){ const m = String(model||"").match(/CL\s*\d+\s*-\s*(.+)$/i); v = m ? m[1] : ""; if(/^(NPT|BSP)/i.test(v)) v = "Screwed "+v; }
+  if(!v) return ""; if(/ANSI|ASME|B16\.|\bRF\b|\bFF\b|\bRTJ\b/i.test(v) && !/^flanged/i.test(v)) v = "Flanged "+v;
+  return v.replace(/\s+-\s+/g," ")+" ends"; }
+function qStdDescription(est, lines, fv){
+  fv = fv||{}; const model = String(est.model||"");
+  const item = qTitleItem((lines.find(l=>l.item)||{}).item || est.item || "");
+  const mSize = model.match(/(\d+(?:\.\d+)?)\s*NB/i);
+  const size = String(fv.line_size || (mSize ? mSize[1]+"NB" : "")).toUpperCase().replace(/\s+/g,"");
+  const cl = (model.match(/CL\s*(\d+)/i)||[])[1];
+  const head = [[item, size, cl?"Class "+cl:""].filter(Boolean).join(" "), qEndsText(fv.inlet_connection||fv.end_connection, model),
+                fv.cover_design ? String(fv.cover_design).replace(/\s*cover$/i,"")+" cover" : ""].filter(Boolean).join(", ");
+  const groups = new Map();
+  lines.filter(l=>String(l.grade||"").trim()).forEach(l=>{
+    const shape = String(l.material_shape||""); const cast = /^castings?$/i.test(shape);
+    let label = String(l.sub_assembly||l.component||shape).trim(); if(/^body shell$/i.test(label)) label = "Body";
+    const detail = cast ? "" : String(l.material_spec||"").replace(new RegExp("^"+shape.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"\\s*-\\s*","i"),"").trim();
+    const k = l.grade+"|"+(cast?"cast":detail);
+    if(!groups.has(k)) groups.set(k,{cast, grade:l.grade, detail, labels:[]});
+    const g2 = groups.get(k); if(!g2.labels.includes(label)) g2.labels.push(label);
+  });
+  const parts = Array.from(groups.values()).sort((a,b)=>(b.cast?1:0)-(a.cast?1:0))
+    .map(g2=>g2.labels.slice().sort((a,b)=>(/^body$/i.test(b)?1:0)-(/^body$/i.test(a)?1:0)).join(" & ")+": "+(g2.detail?g2.detail+", ":"")+g2.grade+".");
+  const rm = String(fv.raw_material||""); const cert = /3\.2/.test(rm) ? "EN 10204 3.2 certificate." : /3\.1/.test(rm) ? "EN 10204 3.1 MTC." : "";
+  return [head ? head+"." : "", ...parts, cert].filter(Boolean).join(" ");
+}
+// What "format" a description is in: starts "<Item> <size>NB …" and carries labelled parts ("Body: …", "Gasket: …").
+function qDescFormatKey(d){ const t = String(d||"").trim();
+  return (/^[A-Z][A-Za-z&\- ]* \d+(?:\.\d+)?NB\b/.test(t)?"1":"0")+(((t.match(/\b[A-Z][A-Za-z &]{1,30}: /g)||[]).length>=2)?"1":"0"); }
 /* ---- MASTER DATA LOADER (for Estimator) ---- */
 async function loadMasterData(setMasterData) {
   const [bomModels, rateRows, specRows, uomRows, componentRows, subAssemblyRows, modelTblRows, itemRows] = await Promise.all([
@@ -11495,12 +11546,13 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
       else if(hasSpec&&selGrade){rate=cHit?cHit.rate:0;}
       else{rate=0;}
       if(cHit&&cHit.how&&Math.abs(rate-cHit.rate)<0.005) castHow=cHit.how;
+      const castWarn = (cHit&&cHit.warn&&Math.abs(rate-cHit.rate)<0.005) ? cHit.warn : "";   // 2026-12-21T01:00:00Z
       const cost=qty*rate; const sf=ov.sf!==undefined?Number(ov.sf)||0:(l.sf||3.1);
       const salesPrice=sf*cost; const isZeroPrice=!cost||cost===0;
       const cuttingPlan=ov.cutting_plan_layout_size!==undefined?ov.cutting_plan_layout_size:(l.cutting_plan_layout_size||"");
       const cutPlanQty=ov.cutting_plan_qty!==undefined?Number(ov.cutting_plan_qty)||0:(Number(l.cutting_plan_qty)||0);
       const cuttingUom=ov.cutting_plan_uom!==undefined?ov.cutting_plan_uom:(l.cutting_plan_uom||"");
-      return {...l,material_spec:spec,hasSpec,gradeOptions,selGrade,qty,uom,rate,castHow,cost,sf,salesPrice,isZeroPrice,cutting_plan_layout_size:cuttingPlan,cutting_plan_qty:cutPlanQty,cutting_plan_uom:cuttingUom};
+      return {...l,material_spec:spec,hasSpec,gradeOptions,selGrade,qty,uom,rate,castHow,castWarn,cost,sf,salesPrice,isZeroPrice,cutting_plan_layout_size:cuttingPlan,cutting_plan_qty:cutPlanQty,cutting_plan_uom:cuttingUom};
     });
   },[lines,overrides,gradesBySpec,rateBySpecGrade]);
 
@@ -12584,6 +12636,7 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
           disabled:cart.length===0||simpleSaving||descMasterLoading,
           style:{padding:"7px 14px",fontSize:12,fontWeight:600,borderRadius:6,border:"none",cursor:(cart.length===0||simpleSaving||descMasterLoading)?"not-allowed":"pointer",background:(cart.length===0||simpleSaving||descMasterLoading)?"#b5d4f4":"#0c447c",color:"#fff"}
         },simpleSaving?h(React.Fragment,null,h("i",{className:"ti ti-hourglass hourglass-spin","aria-hidden":"true",style:{marginRight:6}}),"Saving…"):(descMasterLoading?"Loading description…":"Save to estimate")),
+        cart.length===0 && !simpleSaving && h("span",{style:{fontSize:11,color:"#7a5000",alignSelf:"center",maxWidth:300,lineHeight:1.3}},"Greyed out until the lines are in the cart — pick the MOC, then press “Save estimate” at the bottom of the BOM."),   // 2026-12-21T01:00:00Z: never a silent grey button
         h("button",{
           onClick:()=>{
             // Cancel abandons THIS in-progress Sl No add and returns to the
@@ -12680,10 +12733,12 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
                         )
                       )
                 ),
+                h("div",{style:{flex:1,display:"flex",flexDirection:"column",gap:3}},
                 h("select", {value:mocSelections[sg.shape]||"", onChange:e=>setMocSelections(s=>({...s,[sg.shape]:e.target.value})), style:{flex:1,padding:"8px 10px",border:"0.5px solid #d8d4c5",borderRadius:6,fontSize:13,background:"#fff",color:"#1c1f1a",fontFamily:"inherit"}},
                   h("option",{value:""},"Select grade…"),
                   sg.gradeOptions.length>0 ? sg.gradeOptions.map(g=>h("option",{key:g,value:g},g)) : h("option",{disabled:true,value:""},"No rates found — set manually")
                 ),
+                h(MocGradeMissing,{shape:sg.lines&&sg.lines[0]?(sg.lines[0].material_shape||sg.shape):sg.shape, spec:sg.lines&&sg.lines[0]?sg.lines[0].material_spec:"", uom:sg.lines&&sg.lines[0]?sg.lines[0].uom:"", hasOptions:sg.gradeOptions.length>0})),
                 mocSelections[sg.shape]&&h("span",{style:{background:"#e1f5ee",color:"#0f6e56",fontSize:11,padding:"3px 8px",borderRadius:10,whiteSpace:"nowrap",marginLeft:4}},"✓")
               )
             : h("div",{key:sg.pulledKey||sg.shape, style:{marginBottom:10}},
@@ -13163,7 +13218,8 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
                 h("td",{style:{padding:"8px 6px",textAlign:"right",verticalAlign:"top"}},h("input",{type:"number",value:l.qty,onChange:e=>setOverride(l.id,"qty_required",e.target.value),style:{width:60,padding:"5px 6px",fontSize:12,textAlign:"right",border:"1px solid "+colors.border,borderRadius:4}})),
                 h("td",{style:{padding:"8px 6px",verticalAlign:"top"}},h(BrUomPick,{ shape:l.material_shape, value:l.uom, onChange:v=>setOverride(l.id,"uom",v), style:{width:65,padding:"5px 6px",fontSize:12,border:"1px solid "+colors.border,borderRadius:4} })),   // 2026-11-23T06:00:00Z
                 h("td",{style:{padding:"8px 6px",textAlign:"right",verticalAlign:"top"}},h("input",{type:"number",value:overrides[l.id]?.rate!==undefined?overrides[l.id].rate:l.rate,onChange:e=>setOverride(l.id,"rate",e.target.value),style:{width:76,padding:"5px 6px",fontSize:12,textAlign:"right",border:"1px solid "+colors.border,borderRadius:4}}),
-                  l.castHow ? h("div",{"data-testid":"cast-how",title:l.castHow,style:{fontSize:10.5,color:colors.muted,marginTop:2,maxWidth:170,marginLeft:"auto",lineHeight:1.3}},"🧱 "+l.castHow+((cwWtOf(l)||{}).src==="Calculated"?" · weight calculated, not actual":"")) : null),   // 2026-12-06T10:00:00Z
+                  l.castHow ? h("div",{"data-testid":"cast-how",title:l.castHow,style:{fontSize:10.5,color:colors.muted,marginTop:2,maxWidth:170,marginLeft:"auto",lineHeight:1.3}},"🧱 "+l.castHow+((cwWtOf(l)||{}).src==="Calculated"?" · weight calculated, not actual":"")) : null,   // 2026-12-06T10:00:00Z
+                  l.castWarn ? h("div",{style:{fontSize:10.5,color:"#854f0b",background:"#fff4d6",border:"1px solid #e0c48a",borderRadius:4,padding:"2px 5px",marginTop:2,maxWidth:190,marginLeft:"auto",lineHeight:1.3}},"⚠ "+l.castWarn+". After saving, use “Ask the Purchase Manager” on the quote's BOM line.") : null),
                 h("td",{style:{padding:"8px 10px",textAlign:"right",fontWeight:700,verticalAlign:"top"}},fmtR(l.cost)),
                 h("td",{style:{padding:"8px 6px",textAlign:"right",verticalAlign:"top"}},h("input",{type:"number",step:"0.1",value:overrides[l.id]?.sf!==undefined?overrides[l.id].sf:l.sf,onChange:e=>setOverride(l.id,"sf",e.target.value),style:{width:52,padding:"5px 6px",fontSize:12,textAlign:"right",border:"1px solid "+colors.border,borderRadius:4}})),
                 h("td",{style:{padding:"8px 10px",textAlign:"right",fontWeight:700,verticalAlign:"top",color:colors.accent}},fmtR(l.salesPrice)),
@@ -14538,6 +14594,7 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
           setValues({...prefill, ...loadedValues, ...forced, ...connForced});
           setOverrides((data&&data.overrides)||{});
           setReview({ exists:!!data, by:(data&&data.reviewed_by)||null, at:(data&&data.reviewed_at)||null });
+          if(!data){ setSectionIdx(0); setFillOpen(true); }   // 2026-12-21T01:00:00Z: a brand-new datasheet opens straight into the step-by-step fill
           originalOverridesRef.current = (data&&data.overrides)||{};
           originalValuesRef.current = loadedValues;
         }
@@ -15088,7 +15145,7 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
             h("span",{style:{fontSize:11,color:colors.mutedLight}},"Section "+(secIdx+1)+" of "+editableSections.length),
             secIdx<editableSections.length-1
               ? h("button",{onClick:()=>setSectionIdx(i=>Math.min(editableSections.length-1,i+1)),style:btnPrimary},"Next")
-              : h("button",{onClick:async()=>{ await saveAll(); setFillOpen(false); },style:{...btnPrimary,background:"#1c8c56"}},"Save & close")
+              : h("button",{onClick:async()=>{ await saveAll(); setFillOpen(false); if(hasUnresolvedMoc){ alert("Saved. One more step before this datasheet can be reviewed — pick one grade for:\n\n\u2022 "+template.sections.flatMap(s=> s.bomSection ? getSectionRows(s).filter(r=>r.needsChoice).map(r=>r.label) : []).join("\n\u2022 ")+"\n\nGo to 7. Material Data and press “Pick just one grade” on that line."); } },style:{...btnPrimary,background:"#1c8c56"}},"Save & close")   // 2026-12-21T01:00:00Z: told at the end of the fill, not only at Mark as reviewed
           )
         )
       )
@@ -22378,11 +22435,25 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       if(String(est.description||"").trim()) descDoneCount++;
       else missing.push({section:"Sl No "+est.item_sl_no, items:["Description not entered"]});
     });
+    // 2026-12-21T01:00:00Z: the header prints on page 1 — an empty Address or Signatory printed "—"; and every Sl No
+    // description in one quote must read in one format (the summary page lists them one under another).
+    let headerOk = true;
+    if(estimatesRows.length && mode!=="contract"){
+      const hd = estimatesRows[0], hm = [];
+      if(!String(hd.customer_address||"").trim()) hm.push("Address (Quote header — the customer's billing address)");
+      if(!String(hd.signatory_name||"").trim()) hm.push("Signatory (Quote header)");
+      if(hm.length){ missing.push({section:"Quote header", items:hm, type:"header"}); headerOk = false; }
+    }
+    let descFormatOk = true;
+    if(estimatesRows.length>1){
+      const keys = estimatesRows.filter(e=>String(e.description||"").trim()).map(e=>qDescFormatKey(e.description));
+      if(new Set(keys).size>1){ descFormatOk = false; missing.push({section:"Descriptions", items:["The Sl No descriptions are not in one format — press “⟳ One format for all Sl Nos” on the BOM tab"], type:"desc_format"}); }
+    }
     // Three states, not just done/not-done — a quote with 5 Sl Nos where
     // only 2 have datasheets looks very different from one where none do,
     // and lumping them together hid that difference before.
     const datasheetsState = slCount===0 ? "none" : dsDoneCount===0 ? "none" : dsDoneCount===slCount ? "all" : "some";
-    const descriptionsState = slCount===0 ? "none" : descDoneCount===0 ? "none" : descDoneCount===slCount ? "all" : "some";
+    const descriptionsState = slCount===0 ? "none" : descDoneCount===0 ? "none" : (descDoneCount===slCount && descFormatOk) ? "all" : "some";
     const { data: pendingLines } = await sb.from("estimate_lines").select("id,item_sl_no,component,excel_file_name").eq("reference_number",refNumber).eq("validation_status","Pending");
     if(pendingLines && pendingLines.length){
       const bySl = new Map();
@@ -22452,7 +22523,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
         poPricingDone = false;
       }
     }
-    return { ready: missing.length===0, missing, incompleteBomDetails, categories:{ terms:termsDone, datasheets:datasheetsState, descriptions:descriptionsState, bomComplete:bomCompleteState, validation:validationDone, poPricing:poPricingDone } };
+    return { ready: missing.length===0, missing, incompleteBomDetails, categories:{ header:headerOk, terms:termsDone, datasheets:datasheetsState, descriptions:descriptionsState, bomComplete:bomCompleteState, validation:validationDone, poPricing:poPricingDone } };
   },[modelItemMap,mode]);
   const [readiness,setReadiness]=useState({ready:false,missing:[],loading:true,categories:{terms:false,datasheets:"none",descriptions:"none",bomComplete:"none",validation:false,poPricing:true}});
   const refreshReadiness=useCallback(async(refNumber)=>{
@@ -22745,6 +22816,31 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
   // checked line is saved to bom_incomplete_exemption_tbl and clears that
   // Model everywhere, not just here.
   const [showBomExemptions,setShowBomExemptions]=useState(false);
+  // 2026-12-21T01:00:00Z: ⟳ One format for all Sl Nos — preview old → new, then Apply (typed-by-hand flag set, so no master rule rewrites it later)
+  const [qFmt,setQFmt]=useState(null);   // {ref, rows:[{id,sl,oldD,newD}], busy}
+  const qOneFormatOpen = async()=>{
+    if(!openRef) return; const ref = openRef.reference_number;
+    const b = await fetchQuoteBundle(ref);
+    const rows = b.estimatesRows.map(e=>{ const ds = b.datasheetsRows.find(d=>d.item_sl_no===e.item_sl_no);
+      return { id:e.id, sl:e.item_sl_no, oldD:e.description||"", newD:qStdDescription(e, b.linesRows.filter(l=>l.item_sl_no===e.item_sl_no), ds&&ds.field_values) }; });
+    setQFmt({ ref, rows, busy:false });
+  };
+  const qOneFormatApply = async()=>{
+    if(!qFmt) return;
+    const run = async()=>{
+      setQFmt(q=>({...q,busy:true}));
+      for(const r of qFmt.rows){ if(!r.newD.trim() || r.newD===r.oldD) continue;
+        const { error } = await sb.from("estimates").update({description:r.newD.trim(),description_is_manual:true}).eq("id",r.id);
+        if(error){ alert("Sl No "+r.sl+" not saved: "+error.message); setQFmt(q=>({...q,busy:false})); return; }
+        setRefs(rs=>rs.map(x=>x.id===r.id?{...x,description:r.newD.trim(),description_is_manual:true}:x));
+        setOpenRef(o=>o&&o.id===r.id?{...o,description:r.newD.trim(),description_is_manual:true}:o);
+      }
+      await logAudit("UPDATE","estimates",qFmt.ref,"Sl No descriptions put in one format ("+qFmt.rows.length+" Sl Nos)",user?.username||"unknown",null,{rows:qFmt.rows.map(r=>({sl:r.sl,from:r.oldD,to:r.newD}))});
+      setQFmt(null); refreshReadiness(refFilter);
+    };
+    if(openRef && isQuoteLocked(openRef.quote_status,user)){ setAuthGate({requiredType:"edit",action:run, what:"Putting the Sl No descriptions in one format on a locked quote" }); return; }
+    run();
+  };
   const openBomFix = ()=>{
     if(quoteAnyNonDraft()){ alert(mode==="contract" ? "Order Acceptance "+soCt()+" is issued — the master BOM can't be corrected from here. Correct this Order Acceptance's BOM with ✎ Edit BOM (admins), and the model master in the BOM master." : "This quote has already left Draft — correcting the master BOM here isn't available. Start an amendment instead if this still needs fixing."); return; }
     if(isAdmin) setShowBomFixPrompt(true);
@@ -26378,7 +26474,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     }
   };
 
-  const READINESS_SEGMENTS = [["terms","Commercial Terms"],["datasheets","Datasheets"],["descriptions","Descriptions"],["bomComplete","BOM Complete"],["validation","Validation"]];
+  const READINESS_SEGMENTS = [["header","Header"],["terms","Commercial Terms"],["datasheets","Datasheets"],["descriptions","Descriptions"],["bomComplete","BOM Complete"],["validation","Validation"]];
   const THREE_STATE_SEGMENTS = new Set(["datasheets","descriptions","bomComplete"]);
   const segmentIsDone = (key,val)=> THREE_STATE_SEGMENTS.has(key) ? val==="all" : !!val;
   const renderReadinessBar = (categories, opts={})=>{
@@ -27274,6 +27370,12 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
               h("div",{style:{fontSize:11,color:colors.text}},h("strong",null,pdfGenCounts.total),h("span",{style:{color:colors.mutedLight}}," generated")),
               pdfGenCounts.byUser.map(u=>h("span",{key:u.user,style:{fontSize:10.5,background:"#f4f2ea",borderRadius:5,padding:"3px 8px"}},u.user+" "+u.count))
             ),
+            readiness.categories.bomComplete!=="all" && readiness.incompleteBomDetails && readiness.incompleteBomDetails.length>0 && h("div",{style:{marginTop:8,padding:"8px 10px",background:"#fdecea",border:"1px solid #f0997b",borderRadius:6,fontSize:12,color:"#a3312a",display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}},   // 2026-12-21T01:00:00Z: the way out, right where the red chip is
+              h("span",{style:{flex:1,minWidth:240}},h("strong",null,"Incomplete BOM: "),readiness.incompleteBomDetails.map(d=>"Sl No "+d.slNo+" missing "+d.missingParams.map(p=>p.label||mocParamValues(p).join(" or ")).join(", ")).join(" · "),
+                ". If the part is really not needed (e.g. screwed cover, no bolts or nuts), exempt it with a reason; if it was left out of the BOM, add it."),
+              isAdmin ? h("button",{onClick:()=>setShowBomExemptions(true),style:{...btnSmall,fontSize:11,padding:"4px 9px",border:"1px solid #a3312a",color:"#a3312a"}},"Exemptions")
+                      : h("span",{style:{fontSize:11}},"Exempting needs a BOM-exception code — enter it at Quote header › Incomplete BOM › Exemptions. ",h(WhoCan,{ mod:"bom", pre:"Who to ask — ", kind:"BOM-exception code" })),
+              h("button",{onClick:openBomFix,style:{...btnSmall,fontSize:11,padding:"4px 9px",border:"1px solid #a3312a",color:"#a3312a"}},isAdmin?"Fix now":"Enter the BOM-fix code")),
             isAdminOrAbove && h("div",{style:{marginTop:8,paddingTop:8,borderTop:"1px solid #eceae0"}},
               h("button",{onClick:generateIncompletePdfCode,disabled:genPdfCodeBusy,style:{...btnSecondary,padding:"4px 10px",fontSize:11}},genPdfCodeBusy?"Generating…":"Generate Incomplete-PDF code"),
               justGenPdfCode && h("div",{style:{fontSize:12,marginTop:6}},"Incomplete-PDF code: ",h("strong",null,justGenPdfCode),"  — give this to whoever needs to print past a missing Customer/Signatory."),
@@ -27282,7 +27384,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
               justGenBomSkipCode && h("div",{style:{fontSize:12,marginTop:6}},"Skip-BOM-line code: ",h("strong",null,justGenBomSkipCode)," — give this to whoever needs to skip an Incomplete BOM line (one line, or Select all, per code)."),
               genBomSkipCodeMsg && h("div",{style:{fontSize:11.5,color:colors.danger,marginTop:6}},genBomSkipCodeMsg),
               h("button",{onClick:generateBomExceptionCode,disabled:genBomExceptionCodeBusy,style:{...btnSecondary,padding:"4px 10px",fontSize:11,marginTop:8}},genBomExceptionCodeBusy?"Generating…":"Generate BOM-exception code"),
-              justGenBomExceptionCode && h("div",{style:{fontSize:12,marginTop:6}},"BOM-exception code: ",h("strong",null,justGenBomExceptionCode)," — give this to whoever needs to mark one missing BOM component as an exception (not skip the whole line)."),
+              justGenBomExceptionCode && h("div",{style:{fontSize:12,marginTop:6}},"BOM-exception code: ",h("strong",null,justGenBomExceptionCode)," — give this to whoever needs to mark one missing BOM component as an exception (not skip the whole line). They enter it at Quote header › red “Incomplete BOM” banner › Exemptions › Just this quote."),
               genBomExceptionCodeMsg && h("div",{style:{fontSize:11.5,color:colors.danger,marginTop:6}},genBomExceptionCodeMsg),
               // 2026-11-06T09:30 (approval build): the BOM-fix code had no generator anywhere
               h("button",{"data-testid":"gen-bom-fix",onClick:generateBomFixCode,disabled:genBomFixBusy,style:{...btnSecondary,padding:"4px 10px",fontSize:11,marginTop:8}},genBomFixBusy?"Generating…":"Generate BOM-fix code"),
@@ -27513,6 +27615,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
                     ? h("div",{style:{fontSize:13,fontWeight:700,color:colors.text}},openRef.description)
                     : h("div",{style:{fontSize:11.5,color:colors.danger}},"Description is missing for this Sl No — required for the quote to be \"ready to go\"."),
                   h("button",{onClick:()=>{ setDescDraft(openRef.description||""); setEditingDescSlNo(true); setUnsavedGuard(true,"You have an unsaved description edit. Leave anyway?"); },style:{...btnSmall,fontSize:10.5,padding:"3px 9px"}},"Edit"),
+                  refs.filter(r=>r.reference_number===openRef.reference_number).length>1 && h("button",{onClick:()=>qOneFormatOpen(),title:"Rewrite every Sl No description of this quote in one format, from each Sl No's BOM and datasheet — you see old and new before anything changes",style:{...btnSmall,fontSize:10.5,padding:"3px 9px",color:"#0c447c",borderColor:"#9fb8e3"}},"⟳ One format for all Sl Nos"),   // 2026-12-21T01:00:00Z
                   (descStale && openRef?.description_is_manual) && h("span",{
                     title:"This description was typed by hand, and a BOM change since then would have produced different wording. It has been left exactly as you wrote it. You will be asked whether to update it when you leave this Sl No.",
                     style:{fontSize:10.5,color:"#854f0b",background:"#fff4d6",border:"1px solid #e0c48a",padding:"2px 8px",borderRadius:9,cursor:"help"}},
@@ -27527,11 +27630,23 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
                     "No description rule for \u201c"+descMasterMissingItem+"\u201d \u2014 manual only"),
                   descMasterRowForItem && h("button",{onClick:rebuildDescriptionFromBom,style:{...btnSmall,fontSize:10.5,padding:"3px 9px",color:"#8a6d1f",borderColor:colors.accent}},"Rebuilt From BOM")
                 ),
+                qFmt && h("div",{style:{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.45)",zIndex:1260,display:"flex",alignItems:"center",justifyContent:"center",padding:20}},
+                  h("div",{style:{background:"#fff",borderRadius:12,padding:"22px 26px",width:820,maxWidth:"calc(94vw / var(--uiz,1))",maxHeight:"86vh",overflow:"auto"}},
+                    h("div",{style:{fontWeight:700,fontSize:15,marginBottom:4}},"One format for all Sl Nos — "+qtLabel(qFmt.ref)),
+                    h("div",{style:{fontSize:11.5,color:colors.mutedLight,marginBottom:12}},"Built from each Sl No's BOM grades and datasheet (size, ends, cover, certificate). Nothing changes until you press Apply. Edit any new text here first if needed."),
+                    qFmt.rows.map((r,i)=>h("div",{key:r.id,style:{border:"1px solid "+colors.border,borderRadius:8,padding:"8px 10px",marginBottom:8}},
+                      h("div",{style:{fontSize:12,fontWeight:700,marginBottom:4}},"Sl No "+r.sl),
+                      h("div",{style:{fontSize:11.5,color:"#a3312a",marginBottom:4}},h("b",null,"Now: "),r.oldD||"—"),
+                      h("textarea",{value:r.newD,rows:3,onChange:e=>{ const v=e.target.value; setQFmt(q=>({...q,rows:q.rows.map((x,j)=>j===i?{...x,newD:v}:x)})); },style:{...inputStyle,width:"100%",fontSize:12.5,lineHeight:1.5,fontFamily:"inherit"}}))),
+                    h("div",{style:{display:"flex",justifyContent:"flex-end",gap:8,marginTop:10}},
+                      h("button",{onClick:()=>setQFmt(null),disabled:qFmt.busy,style:btnSecondary},"Cancel"),
+                      h("button",{onClick:qOneFormatApply,disabled:qFmt.busy,style:btnPrimary},qFmt.busy?"Saving…":"Apply to all Sl Nos")))),
                 editingDescSlNo && h("div",{style:{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.45)",zIndex:1260,display:"flex",alignItems:"center",justifyContent:"center",padding:20}},
                   h("div",{style:{background:"#fff",borderRadius:12,padding:"24px 28px",width:600,maxWidth:"calc(92vw / var(--uiz,1))"}},
                     h("div",{style:{fontWeight:700,fontSize:15,marginBottom:4}},"Edit Description — "+qtLabel(openRef.reference_number)+" · Sl No "+openRef.item_sl_no),
                     h("div",{style:{fontSize:11,color:colors.mutedLight,marginBottom:14}},"Plenty of room to actually read and edit the full text."),
                     h("textarea",{value:descDraft,onChange:e=>setDescDraft(e.target.value),rows:6,style:{...inputStyle,fontSize:14,lineHeight:1.6,resize:"vertical",fontFamily:"inherit",padding:"12px 14px"}}),
+                    h("button",{type:"button",onClick:async()=>{ const b = await fetchQuoteBundle(openRef.reference_number); const ds = b.datasheetsRows.find(d=>d.item_sl_no===openRef.item_sl_no); setDescDraft(qStdDescription(openRef, b.linesRows.filter(l=>l.item_sl_no===openRef.item_sl_no), ds&&ds.field_values)); },style:{...btnSmall,fontSize:11,marginTop:8}},"Fill in the standard format (from BOM + datasheet)"),   // 2026-12-21T01:00:00Z
                     h("div",{style:{display:"flex",justifyContent:"flex-end",gap:8,marginTop:14}},
                       h("button",{onClick:()=>{ setEditingDescSlNo(false); setUnsavedGuard(false); },style:btnSecondary},"Cancel"),
                       h("button",{onClick:()=>{
@@ -27758,7 +27873,13 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
                         }
                       }),
                       isManualRate&&h("div",{style:{fontSize:9,color:"#b87333",marginTop:1}},"⚠ manual"),
-                      castHowS&&h("div",{"data-testid":"cast-how",title:castHowS,style:{fontSize:9.5,color:colors.muted,marginTop:1,maxWidth:170,lineHeight:1.3}},"🧱 "+castHowS)
+                      castHowS&&h("div",{"data-testid":"cast-how",title:castHowS,style:{fontSize:9.5,color:colors.muted,marginTop:1,maxWidth:170,lineHeight:1.3}},"🧱 "+castHowS),
+                      castHowS&&castHit.warn&&h("div",{style:{fontSize:9.5,color:"#854f0b",background:"#fff4d6",border:"1px solid #e0c48a",borderRadius:4,padding:"2px 5px",marginTop:2,maxWidth:190,lineHeight:1.3}},   // 2026-12-21T01:00:00Z
+                        "⚠ "+castHit.warn+". ",
+                        h("button",{type:"button",onClick:async(ev)=>{ const b=ev.currentTarget; b.disabled=true; b.textContent="Asking…";
+                          try{ const who = await castRateAskPM(castHit, currentGrade, l.reference_number, l.item_sl_no, user?.employee_name||user?.username||""); b.textContent="✓ Asked "+who.join(" or "); }
+                          catch(e){ b.disabled=false; b.textContent="Ask the Purchase Manager"; alert("Could not make the card: "+(e.message||e)); } },
+                          style:{...btnSmall,fontSize:9.5,padding:"1px 6px",marginTop:2}},"Ask the Purchase Manager"))
                     ),
                     h("td",{style:{padding:"4px 5px"}},
                       h("input",{type:"number",step:"0.1",value:getLineVal(l,"sf")||3.1,onChange:e=>setLineEdit(l.reference_number,l.sl_no,"sf",e.target.value),onBlur:()=>saveLineEdit(l),style:{...inStyle(!!(lineEdits[key]?.sf)),width:48,textAlign:"right"}})
@@ -29208,6 +29329,17 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
           isAdmin ? "Check \"Continue anyway\" above the Inco Terms field to save with this mismatch." : "Can't save — Price Basis and Inco Terms don't match. Only an Admin can override this."
         ),
         h("div",{style:{display:"flex",justifyContent:"flex-end",gap:8,marginTop:16,borderTop:"1px solid "+colors.border,paddingTop:14}},
+          mode!=="contract" && !ctLocked && h("button",{onClick:async()=>{   // 2026-12-21T01:00:00Z: same register tab (region) — the last offer's terms, into the form only
+            const ref = String(quoteExportRef||""); const base = ref.replace(/-Rev-\d+$/i,""); const pre = (base.match(/^[A-Za-z]+/)||[""])[0];
+            if(!pre){ alert("This quote number has no region prefix to look up."); return; }
+            const { data, error } = await sb.from("quote_commercial_terms").select("*").ilike("reference_number",pre+"%").order("updated_at",{ascending:false}).limit(25);
+            if(error){ alert("Could not read past terms: "+error.message); return; }
+            const src = (data||[]).find(r=>String(r.reference_number).replace(/-Rev-\d+$/i,"")!==base);
+            if(!src){ alert("No earlier offer in the "+pre+" register has commercial terms yet — fill them by hand this once."); return; }
+            if(!confirm("Fill this form with the terms of "+src.reference_number+" (last offer in the "+pre+" register)?\n\nNothing is saved until you press Save terms; change anything first.")) return;
+            const keep = {...src}; ["id","reference_number","updated_by","updated_at","gst_structure_id","gst_structure_name","gst_components_snapshot","price_summary_gst"].forEach(k=>delete keep[k]);
+            setCtData(d=>({...(d||{}), ...keep}));
+          },style:{...btnSecondary,marginRight:"auto"}},"Copy from the last offer in this region"),
           h("button",{onClick:()=>setShowCommercialTerms(false),style:btnSecondary},"Cancel"),
           ctLocked
             ? h("button",{onClick:()=>{ const r = prompt("Amend the terms after the O.A was sent.\n\nReason (kept in Revision History):"); if(r && r.trim()) setCtAmend({ reason:r.trim() }); },style:btnPrimary},"Amend terms…")
@@ -41346,6 +41478,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"21 Dec 2026", summary:"Built on 2026-12-21T01:00:00Z, on top of 2026-12-20T23:00:00Z. No SQL. QUOTE PROMPTS (from finishing FXSA260058): the app now says what is missing and what to do. (1) ONE FORMAT for Sl No descriptions: readiness flags a quote whose descriptions are in different styles (Descriptions chip amber); BOM tab › ⟳ One format for all Sl Nos rewrites every Sl No from its BOM grades and datasheet (size, class, ends, cover, parts, certificate) — old and new shown, nothing saved until Apply; Edit description has Fill in the standard format. (2) MOC picker: 'Customer's grade not in this list?' explains why (only grades with a rate are listed), never pick a lower grade, + Add a rate opens Purchase › Material rates › New rate filled. (3) A rate, spec, grade, shape or UOM added in the masters reaches the estimator at once — no Refresh master data needed. (4) Save to estimate, when greyed, says why (lines first to the cart with Save estimate). (5) A new datasheet opens straight into the step-by-step fill; at Save & close it says if a Material Data line needs one grade picked. (6) Preview: the Incomplete BOM line with Exemptions / Fix now sits under the red chip; the BOM-exception code says where it is entered. (7) Readiness: new Header chip — Address and Signatory must be filled. (8) Commercial terms: Copy from the last offer in this region (same register prefix) — fills the form only. (9) Casting rates: a series rate more than 25% under the grade's general Casting rate is flagged on the BOM line; Ask the Purchase Manager makes one card per series + grade on the Purchase Manager's board." },
   { date:"20 Dec 2026", summary:"Built on 2026-12-20T23:00:00Z, on top of 2026-12-20T21:00:00Z. No SQL. PK BUILD (from the live test on Yanama YPR-057041): Auto-build now makes the Quote Register line itself (next number of the customer's tab, same checks as + New Register Line; reuses a line already registered for the same Enquiry No); a new draft customer gets city, country and zone from the Destination (\"City, Country\"), and an existing customer's blank city / country are filled; the Enquiry folder link (Drive) is on the screen for mail intakes too and is required before Auto-build; the enquiry form opens with the Quote# filled; models with a master BOM rank first and the list says \"no master BOM\". TRAINING: Enquiry to quote guide (FMQ-TRN-E2Q-001), a voiced live tour on the real screen and a quiz (Training › Enquiry to quote) — Flometriq only." },
   { date:"20 Dec 2026", summary:"Built on 2026-12-20T21:00:00Z, on top of 2026-12-20T19:00:00Z. SQL: structure_e2q_part2_2026-12-20.sql (one column on e2q_intake_tbl, one new table ask_saved_tbl). ENQUIRY TO QUOTE: model pick list ranked by item type, size, class and ends, with models picked before for the same line first (★); ▶ All lines in turn — after each Sl No is saved through the app's own form, the next line opens by itself (it waits when the estimator chooses to build a datasheet). PART 2: learning log (what Assist read vs what was saved, the model picked), shadow scoring of two model rules, 📈 Learning dashboard, a rule goes live only at 95% over the last 30 cases and only when the MD post approves; ✨ Ask anything: saved answers (only me / shared), shown when the same question is typed again." },
   { date:"20 Dec 2026", summary:"Built on 2026-12-20T19:00:00Z, on top of 2026-12-20T17:00:00Z. SQL: structure_enquiry_to_quote_2026-12-20.sql (one new table, e2q_intake_tbl). MAIL ACCESS BY THE GRID: only Super Admins see all mail (the VP Projects post no longer does); everyone else sees the mail of the mailboxes their post is ticked on in Grid setup › ✉ Mail › Mailboxes; the Bank / admin and ICEGATE lists follow the mailbox whose list is Bank / admin (finance@); the Tasks › ✉ Mail menu item shows for every post ticked on a mailbox. ENQUIRY TO QUOTE (Part 1): CRM › 📨 Enquiry to quote and ✉ Mail › 📨 Enquiry to quote — read sheet (✨ Assist or typed / pasted), hurdles by post, a prompt every time (Suggest only / Auto-build draft), draft customer, the enquiry form filled, Sl No 1 opened with the model, a side panel with 📋 Copy and ➕ Sl No, hurdle lines on the enquiry card due in 2 days, Technical Head told about draft BOMs / drawings. ➕ New quote is unchanged." },
@@ -70016,6 +70149,7 @@ function App() {
   useEffect(()=>{ if(user) refreshLateCounts(); },[user,refreshLateCounts]);
   useEffect(()=>{ if(user && user.role==="super_admin") refreshAbandonedCount(); },[user,refreshAbandonedCount]);
   const refresh=useCallback(()=>{ setMasterData(m=>({...m,loadingMaster:true})); loadMasterData(setMasterData); },[]);
+  useEffect(()=>{ const f=()=>{ loadMasterData(setMasterData); }; window.addEventListener("masters-changed",f); return ()=>window.removeEventListener("masters-changed",f); },[]);   // 2026-12-21T01:00:00Z: a new rate/spec/grade reaches the estimator at its trigger
 
   useEffect(()=>{
     const handler = (e)=>{ if(window.__unsavedGuard.dirty){ e.preventDefault(); e.returnValue=""; } };
@@ -83569,9 +83703,23 @@ function castLineRate(rbsg, line, spec, grade){
   }
   if(hit && cwN(hit.rate)>0 && castIsKg(hit.uom)){
     const d0 = cwDens(w.grade), d1 = cwDens(grade); const kg = w.kg*d1/d0;
-    return { rate:r2(kg*cwN(hit.rate)), uom:"Nos", how:w.kg+" kg ("+w.grade+")"+(Math.abs(d1-d0)>1e-9?" × "+d1+"/"+d0:"")+" × "+cwN(hit.rate)+"/kg"+(hit.cast?" ("+hit.cast+")":""), wt:w };
+    // 2026-12-21T01:00:00Z: a series rate far under the grade's general Casting rate is flagged for the Purchase Manager
+    let warn = ""; const plain = hit.cast && rbsg ? rbsg.get("Casting||"+grade) : null;
+    if(plain && castIsKg(plain.uom) && cwN(plain.rate)>0 && cwN(hit.rate) < 0.75*cwN(plain.rate))
+      warn = String(hit.cast).replace(/^series\s*/i,"Series ")+" rate ₹"+cwN(hit.rate)+"/kg is "+Math.round(100-100*cwN(hit.rate)/cwN(plain.rate))+"% under the general "+grade+" rate ₹"+cwN(plain.rate)+"/kg";
+    return { rate:r2(kg*cwN(hit.rate)), uom:"Nos", how:w.kg+" kg ("+w.grade+")"+(Math.abs(d1-d0)>1e-9?" × "+d1+"/"+d0:"")+" × "+cwN(hit.rate)+"/kg"+(hit.cast?" ("+hit.cast+")":""), wt:w, warn, series:hit.cast||"", seriesRate:cwN(hit.rate), plainRate:plain?cwN(plain.rate):null };
   }
   return hit;
+}
+// 2026-12-21T01:00:00Z: ask the Purchase Manager (by post) to confirm a casting rate — one card per series + grade, a checklist line per quote Sl No
+async function castRateAskPM(hit, grade, qref, slNo, by){
+  await loadPostPeople(); let who = postHolders("purchase_manager"); if(!who.length) who = [POST_VACANT_CONTACT];
+  const series = String(hit.series||"").replace(/^series\s*/i,"");
+  const due = sirAddDays(new Date().toISOString(), 1);
+  const line = "Quote# "+qref+" Sl No "+slNo+" — "+hit.warn+". Confirm the series rate, or add the correct one in Purchase › Material rates (new rates only; existing rates are not changed). Asked by "+by;
+  for(const w of who) await cwCard({ title:"🧱 Casting rate to confirm — "+series+" · "+grade, assignee:w, ref:"CASTRATE:"+series+"|"+grade, due, labels:["Purchase","Rates"],
+    notes:"The estimator priced a casting at the "+series+" series rate, well under the general rate for "+grade+". Decide which is right; the quote waits for your answer.", lines:[line], append:true });
+  return who;
 }
 // a casting line's live rate for Refresh price
 async function castLineRateLive(line, spec, grade){
