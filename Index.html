@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-21T10:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-21T12:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -2154,6 +2154,22 @@ async function refreshQuoteValues(refs, user, onProgress){
   };
   await Promise.all([worker(),worker(),worker(),worker()]);
 }
+// 2026-12-21T12:00:00Z: quote values are no longer worked out each time the Quotes report opens (incident 559:
+// 1,547 reads a minute with nobody clicking — every opener re-did the same stale and missing quotes). Only quotes that
+// HAVE Sl Nos are worked out (a quote with none can never get a value, so it is skipped instead of retried for ever).
+async function qvValuable(refs){
+  const has = new Set(); const list = Array.from(new Set((refs||[]).filter(Boolean)));
+  for(let k=0;k<list.length;k+=150){ const { data } = await sb.from("estimates").select("reference_number").in("reference_number",list.slice(k,k+150)); (data||[]).forEach(r=>has.add(r.reference_number)); }
+  return list.filter(r=>has.has(r)); }
+const QV_NIGHT_MAX = 300;   // at most this many quotes a night, four at a time
+async function qvalNightSweep(by, u){
+  const st = await fetchPaged(()=>sb.from("quote_value_snapshot_tbl").select("reference_number").eq("is_stale",true));
+  const have = new Set((await fetchPaged(()=>sb.from("quote_value_snapshot_tbl").select("reference_number"))||[]).map(r=>r.reference_number));
+  const est = await fetchPaged(()=>sb.from("estimates").select("reference_number"));
+  const missing = Array.from(new Set((est||[]).map(r=>r.reference_number).filter(r=>r && !have.has(r))));
+  const todo = Array.from(new Set((st||[]).map(r=>r.reference_number).concat(missing))).slice(0, QV_NIGHT_MAX);
+  if(todo.length) await refreshQuoteValues(todo, u || { username:by });
+  return todo.length; }
 async function saveQuoteValueSnapshot(referenceNumber, entityType, user){
   if(!referenceNumber) return;
   try{
@@ -41492,6 +41508,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"21 Dec 2026", summary:"Built on 2026-12-21T12:00:00Z, on top of 2026-12-21T10:00:00Z. No SQL. DATABASE STALLS (incidents 560, 561, 598, 603 — Mail screen open): the Mail list read every mail of the last 60 days in full, pasted pictures included (about 430 KB a mail, ~136 MB each open or Refresh); the list now reads no mail bodies, and a mail's text is read only when its thread is opened (5 at a time, kept for the session). QUOTES REPORT LOOP (incident 559, 1,547 reads a minute with nobody clicking): out-of-date and missing quote values are no longer worked out each time the report opens; a night job does up to 300 a night, the report shows how many are waiting with a Work out values now button, and quotes with no Sl No are skipped instead of retried for ever. CV TABLE: the Edit code box now comes on top of the upload preview (it opened behind it), and a save pops up Saved — n rows." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T10:00:00Z, on top of 2026-12-21T08:00:00Z. No SQL. SERVED-BY ZONE (Sonia, Shri Svastika Exports): a customer's own Zone (North / South / West / East on the customer form) now decides its Quote Register tab and sales region when it differs from its state's zone — e.g. a Rajasthan customer (state West) served by North. Setting a zone that differs from the state asks why; the Sales Head post gets a bell and it is in the audit log. The customer form shows “⚑ Rajasthan · served by North”. The States and Zones master stays the rule for everyone else." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T08:00:00Z, on top of 2026-12-21T06:00:00Z. No SQL. STAGE FIXES: (A) an order shipped in part on a DC with no lot shows “part: x of y Nos despatched” and stays in Production review (260160, 250083, 260121, 260070, 260117); (B) the Order Status board follows the route-card rule like every other screen, and a closed OA's unshipped lot no longer sits at Ready; (C) the OA step strip, Order Processing Review, Orders by stage and the production lists no longer show an order at a buying / BOM step once a DC, despatch or route card has moved it on; (D) Work Orders: the “Despatched — payment awaited” chip counts DCs with no lot, and orders paid in full leave the list; (E) Pending orders shows the hold reason. PARKED ORDERS (#69): one step clock — a hold whose reason pauses the clock means nobody is late: no late, no chase, no Remind; only the hold review once its date comes; the clock restarts from the release date; night check lists any paused order still chased. DOCUMENT TRAIL (#68): one trail order (Rev, day, order of entry) and one stamping rule (a back-dated entry never sorts before an entry made earlier that day); night check; 260164-GAD corrected. CASTING SPECS (#64, #66): Setup › 🧹 Masters to fix › Casting specs — map old casting specs on open POs to Casting-<model>, with suggestions; three clear messages; a casting GRN line with an unmapped master saves with “casting weight check pending” and a card to the Technical Head post; new PO lines take only Casting-<model with a casting line>; night list. PATTERNS & CONSUMABLES (#70): a Pattern PO line asks for the casting model and the spec becomes Pattern-<model> (added to the master by the app); old pattern specs to confirm; consumable shapes (one list) — their requests go to the Purchase Manager post, who also adds their specs; shape / spec merge and Grade needed switch on the same screen." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T06:00:00Z, on top of 2026-12-21T04:00:00Z. No SQL. OLDER HISTORY INSIDE THE SCREENS: (1) a task card keeps its whole history in the app as long as the card is on a board — the vault job only removes history lines of cards no longer on the boards (finished cards are archived with their history by the nightly 90-day purge). (2) Activity & Risk Report and Delete Activity Report: when the dates reach past the 30 days kept in the app, a strip says how many days live in the vault and adds them to the report, 7 days a press (Super Admins). Document history reads the document records, not the audit log, so it is complete already." },
@@ -56926,8 +56943,8 @@ function QuotesReportScreen({ user, onOpenQuote, initialFilters, onOpenContract 
   // waiting for someone to open it. Legacy quotes take their value from
   // the value sheet instead.
   const refreshMissingValues = async(list)=>{
-    const needs = list.filter(r=>!r.is_legacy && (r.value_inr==null || r.value_stale)).map(r=>r.reference_number);
-    if(!needs.length) return;
+    const needs = await qvValuable(list.filter(r=>!r.is_legacy && (r.value_inr==null || r.value_stale)).map(r=>r.reference_number));
+    if(!needs.length){ setValueNeed(0); return; }
     setValueJob({done:0,total:needs.length});
     try{
       await refreshQuoteValues(needs, user, (done,total)=>setValueJob({done,total}));
@@ -56943,6 +56960,7 @@ function QuotesReportScreen({ user, onOpenQuote, initialFilters, onOpenContract 
     } finally { setValueJob(null); }
   };
   const valueRunRef = useRef(false);
+  const [valueNeed,setValueNeed] = useState(0);   // 2026-12-21T12:00:00Z: quotes still without an up-to-date value (worked out at night or on the button)
   // ---- LEGACY VALUE SHEET (2 Oct, 114) ---------------------------------
   // Download: every legacy quote, Indian customers on one sheet (value in
   // INR), everyone else on another (value in USD), and a third sheet for
@@ -57323,7 +57341,8 @@ function QuotesReportScreen({ user, onOpenQuote, initialFilters, onOpenContract 
       setRows(all);
       setLoadedAt(new Date());
       // Background: work out any missing or out-of-date values (114).
-      if(!valueRunRef.current){ valueRunRef.current = true; setTimeout(()=>refreshMissingValues(all).finally(()=>{ valueRunRef.current = false; }),0); }
+      // 2026-12-21T12:00:00Z: NOT worked out on open any more (incident 559) — the night job does it; "Work out values now" does it on a click.
+      setValueNeed(all.filter(r=>!r.is_legacy && (r.value_inr==null || r.value_stale)).length);
     } finally { setLoading(false); }
   },[]);
   useEffect(()=>{ load(); },[load]);   // on a restored report this refreshes quietly behind the rows already shown
@@ -57523,7 +57542,14 @@ function QuotesReportScreen({ user, onOpenQuote, initialFilters, onOpenContract 
     // Apply bar (22 Sep). The list below only changes when Apply filters
     // or Enter is pressed; boxes changed since then are outlined amber.
     !isFull && h("div",{style:{display:"flex",alignItems:"center",gap:10,margin:"-6px 0 14px"}},
-      valueJob ? h("span",{style:{fontSize:11.5,color:"#0c447c"}},"Working out quote values in the background: "+valueJob.done+" of "+valueJob.total+"\u2026")
+      valueJob ? h("span",{style:{fontSize:11.5,color:"#0c447c"}},"Working out quote values: "+valueJob.done+" of "+valueJob.total+"\u2026")
+      : valueNeed>0 ? h("span",{style:{fontSize:11.5,color:"#854f0b",display:"inline-flex",alignItems:"center",gap:8}},
+          valueNeed+" quote"+(valueNeed===1?"":"s")+" without an up-to-date value — worked out tonight by the night job.",
+          h("button",{"data-testid":"qr-values-now",style:{...btnSmall,fontSize:11},title:"Works them out now from this screen (heavy — reads every Sl No of those quotes). Quotes with no Sl No are skipped.",
+            onClick:async(e)=>{ const b = e.currentTarget; b.disabled = true; if(valueRunRef.current) return; valueRunRef.current = true;
+              try{ await refreshMissingValues(latest.current.rows||[]); setValueNeed(0); appToast("✓ Quote values worked out"); }
+              catch(er){ alert("Could not work out the values: "+(er.message||er)); b.disabled = false; }
+              finally{ valueRunRef.current = false; } }},"Work out values now"))
       : pendingKeys.length>0
         ? h("span",{style:{fontSize:11.5,color:"#854f0b"}},pendingKeys.length+" filter"+(pendingKeys.length>1?"s":"")+" changed \u2014 press Apply filters (or Enter) to update the list")
         : h("span",{style:{fontSize:11.5,color:colors.mutedLight}},"The list below matches these filters."),
@@ -66792,7 +66818,7 @@ function CvTableScreen({ user }){
   const [item,setItem] = useState("");
   const [ser,setSer] = useState("");
   const [edit,setEdit] = useState({});   // key -> { cv, gross, source }
-  const [gate,setGate] = useState(null);
+  const [gate,setGate] = useState(null); const gateOk = useRef(false);
   const [up,setUp] = useState(null);     // upload preview
   const fileRef = useRef(null);
   const load = async ()=>{ setBusy("load"); setErr("");
@@ -66842,10 +66868,10 @@ function CvTableScreen({ user }){
           const { error } = await sb.from("cv_table_tbl").upsert(row,{ onConflict:"item,series,size" }); if(error) throw error;
           if(x.change){ try{ await logAudit("UPDATE","cv_table_tbl",x.k,"Cv table "+x.k+": Cv "+(x.ov.cv??"—")+" → "+(x.nv.cv??"—")+", ratio "+(x.ov.gross??"—")+" → "+(x.nv.gross??"—"),me,x.ov,x.nv); }catch(e){} } }
         const cv = await cwPdReadAll("cv_table_tbl","*"); setRows(cv||[]); CW_PD = null; setEdit({});
-        setMsg({ k:"ok", t:"Saved ✔ — "+L.length+" row"+(L.length===1?"":"s")+"." }); if(after) after(); }
+        setMsg({ k:"ok", t:"Saved ✔ — "+L.length+" row"+(L.length===1?"":"s")+"." }); try{ appToast("✓ Saved — "+L.length+" Cv table row"+(L.length===1?"":"s")); }catch(e){} if(after) after(); }   // 2026-12-21T12:00:00Z: pop-up
       catch(e){ setMsg({ k:"bad", t:"Could not save: "+(/cv_table_tbl/.test((e&&e.message)||"") ? "run the SQL structure_cv_table_2026-12-16.sql first." : ((e&&e.message)||e)) }); }
       setBusy(""); };
-    if(needCode) setGate({ run, n:L.filter(x=>x.change).length }); else await run(); };
+    if(needCode){ setUp(u=>u ? { ...u, behind:true } : u); setGate({ run, n:L.filter(x=>x.change).length }); } else await run(); };   // 2026-12-21T12:00:00Z: the upload preview steps aside so the Edit code box is on top
   // ---- Excel fill sheet: every item / series / size from the models, grouped by item ----
   const download = async (onlyItem)=>{ setBusy("xl");
     try{ const ExcelJS = await cwLoadExcelJS(); const wb = new ExcelJS.Workbook(); const ws = wb.addWorksheet("Cv fill",{ views:[{ state:"frozen", ySplit:4, xSplit:4 }] });
@@ -66921,9 +66947,9 @@ function CvTableScreen({ user }){
             td(inp(z,"cv",90),{textAlign:"right"}), td(cv>0?cvNumTxt(cv*0.865):"—",{textAlign:"right"}), td(inp(z,"gross",90),{textAlign:"right"}), td(inp(z,"source",220)),
             td(r ? (r.changed_by||r.filled_by||"")+(r.changed_at||r.filled_at?" · "+cwDmy(r.changed_at||r.filled_at):"") : "—",{fontSize:12,color:colors.muted})); }))))
         : h("div",{style:{padding:"4px 12px 14px",color:colors.muted,fontSize:12.5}}, busy==="load" ? "Loading…" : "Pick the item and the model (series) to see its sizes.")),
-    gate ? h(AuthCodeGate,{ requiredType:"edit", user, onClose:()=>setGate(null), onAuthorized:()=>gate.run(),
+    gate ? h(AuthCodeGate,{ requiredType:"edit", user, onClose:()=>{ setGate(null); setTimeout(()=>{ if(!gateOk.current) setUp(u=>u ? { ...u, behind:false } : u); gateOk.current = false; },0); }, onAuthorized:()=>{ gateOk.current = true; return gate.run(); },
       message:"Changing a saved Cv or screen ratio ("+gate.n+" row"+(gate.n===1?"":"s")+") needs a one-time Edit code — saved pressure drop calculations depend on it. Filling an open row needs no code." }) : null,
-    up ? h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}},
+    up && !up.behind ? h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}},
       h("div",{"data-cvup":"1",style:{background:"#fff",borderRadius:10,padding:"18px 22px",width:640,maxWidth:"92vw",maxHeight:"84vh",overflow:"auto"}},
         h("div",{style:{fontWeight:700,fontSize:14,marginBottom:6}},"Upload — "+up.name),
         h("div",{style:{fontSize:12.5,marginBottom:8}}, up.list.length ? (up.list.filter(x=>!x.change).length+" row(s) to fill (no code), "+up.list.filter(x=>x.change).length+" row(s) change a saved value (Edit code), "+up.list.filter(x=>x.bad).length+" row(s) not a number above 0.") : "Nothing new in this file — every row matches what is saved."),
@@ -79664,7 +79690,8 @@ SWEEPS.push(
   { k:"purdocs", l:"Purchase document reminders (was every sign-in)", m:1440, run:()=>purDocsReminderSweep() },
   { k:"stagechk", l:"Stage check — contradictions to the Super Admins (one list)", m:1440, run:(by)=>ctStageNightCheck(by) },   // 2026-12-17T05:00:00Z (stage build)
   { k:"tourclaim", l:"Tour claims not sent within 7 days of return — cards to the employee and the HOD", m:1440, run:(by)=>tourClaimSweep(by) },   // 2026-12-16T15:00:00Z tour
-  { k:"pbfix",   l:"Production BOM plan check — fix cards to the Technical Head (was each first sign-in of the day)", m:1440, run:(by)=>pbfixSweep(by) });   // 2026-12-15T01:00:00Z LOAD2
+  { k:"pbfix",   l:"Production BOM plan check — fix cards to the Technical Head (was each first sign-in of the day)", m:1440, run:(by)=>pbfixSweep(by) },
+  { k:"qval",    l:"Quote values — out-of-date and missing values worked out (was every Quotes report open; up to "+300+" a night)", m:1440, heavy:true, run:(by,u)=>qvalNightSweep(by,u) });   // 2026-12-21T12:00:00Z   // 2026-12-15T01:00:00Z LOAD2
 const SWEEP_WHEN = {};   // 2026-12-17T07:00:00Z (plan build): every sweep once a day, at the first access after midnight — no 10-minute or 30-minute sweeps (was oascore / purplan / crq / cal on opening, rvw at sign-in)
 function sweepWhen(s){ return SWEEP_WHEN[s.k] || "night"; }
 function sweepDayStart(){ const d = new Date(nowS()); d.setHours(0,0,0,0); return d.getTime(); }
@@ -81580,6 +81607,18 @@ const MAIL_RULES_DEF = { gate_times:["14:30","17:00"], stale_days:2, poloi_head:
 const MAIL_BOX_DEF = [];   // a site's mailboxes come from Grid setup › ✉ Mail (Flometriq's are loaded by its data SQL)
 const MAIL = { cfg:{ ...MAIL_DEF }, rules:{ ...MAIL_RULES_DEF }, boxes:[], senders:{ bank_admin:[] }, ok:null, n:null, subs:new Set(), unseen:[], seenOk:null, me:"", openFn:null, layer:0 };
 const mailBump = ()=> MAIL.subs.forEach(f=>{ try{ f(); }catch(e){} });
+// 2026-12-21T12:00:00Z: the mail LIST reads no bodies. body_html carries pasted pictures (about 400 KB a mail); reading
+// 60 days of it on every open was ~136 MB and stalled the database for everyone (incidents 560, 561, 598, 603).
+// The body of a mail is read only when its thread is opened (mailBodies below), a few mails at a time.
+const MAIL_LIST_COLS = "id,msg_key,boxes,gmail_ids,thread_key,from_addr,from_name,to_addrs,cc_addrs,subject,snippet,received_at,attachments,kind,route_posts,cc_posts,route_reason,contract_number,quote_number,enquiry_number,customer_name,status,done_by,done_at,done_note,po_confirmed_by,po_confirmed_at,card_ids,card_error,is_test,created_at,catchup,release_at,noise_hint,direction,sent_outside,out_id,icegate_ref";
+const MAIL_BODY = new Map();   // id -> { body_html, body_text } — kept for the session, so re-opening a mail reads nothing
+async function mailBodies(ids){
+  const need = Array.from(new Set((ids||[]).map(Number).filter(i=>i>0 && !MAIL_BODY.has(i)))); if(!need.length) return false;
+  for(let k=0;k<need.length;k+=5){ const part = need.slice(k,k+5);
+    const { data, error } = await sb.from("mail_tbl").select("id,body_html,body_text").in("id",part); if(error) throw error;
+    (data||[]).forEach(r=>MAIL_BODY.set(Number(r.id), { body_html:r.body_html, body_text:r.body_text }));
+    part.forEach(i=>{ if(!MAIL_BODY.has(i)) MAIL_BODY.set(i, { body_html:null, body_text:null }); }); }
+  return true; }
 const mailMissing = (e)=> !!e && /mail_tbl|mail_make_cards|does not exist|schema cache/i.test(e.message||"");
 const mailSaved = ()=>{ try{ svClear(); svSetState("saved"); }catch(e){} };   // the corner badge goes green after a mail action
 async function mailCfgLoad(){
@@ -82447,9 +82486,9 @@ function MailScreen({ user }){
     try{ mail3Font(); await mail3SendCfg(true); const oq = sb.from("mail_out_tbl").select("id,box,to_addrs,cc_addrs,bcc_addrs,subject,body_text,attachments,reply_to_mail,mode,step,status,error,created_by,created_at,sent_at,bounced_at").in("status",["draft","failed","bounced","queued","sending"]).order("id",{ ascending:false }).limit(300);
       const or = await oq; setOutRows((or.data||[]).filter(o=>a || sameName(o.created_by, nm))); }catch(e){ setOutRows([]); }
     const since = new Date(Date.now()-60*86400000).toISOString();
-    try{ const d = await fetchPaged(()=>sb.from("mail_tbl").select("*").or("status.eq.new,received_at.gte."+since).order("received_at",{ ascending:false }).order("id",{ ascending:false }));
+    try{ const d = await fetchPaged(()=>sb.from("mail_tbl").select(MAIL_LIST_COLS).or("status.eq.new,received_at.gte."+since).order("received_at",{ ascending:false }).order("id",{ ascending:false }));
       const pers = (MAIL.boxes||[]).filter(b=>b && b.kind==="personal" && !(user && user.role==="super_admin") && !p.includes(b.owner_post)).map(b=>String(b.address).toLowerCase());   // 2026-12-20T11:00:00Z: personal mailboxes — owner + Super Admins only
-      setRows((d||[]).filter(m=>mailVisible(m, p, a, mine) && !(m.boxes||[]).some(x=>pers.includes(String(x).toLowerCase())))); }
+      setRows((d||[]).filter(m=>mailVisible(m, p, a, mine) && !(m.boxes||[]).some(x=>pers.includes(String(x).toLowerCase()))).map(m=>{ const b = MAIL_BODY.get(Number(m.id)); return b ? { ...m, ...b } : m; })); }
     catch(e){ setRows([]); setErr(mailMissing(e) ? "The mail tables are not there yet. A Super Admin runs "+MAIL_SQL+" (both companies), then presses ↻ Refresh." : "Could not read the mail: "+(e.message||e)); } };
   useEffect(()=>{ load(); const stop = onAppRefresh(load); const f = ()=>force(x=>x+1); MAIL.subs.add(f);
     MAIL.openFn = (id)=>{ if(MAIL.openList==="unseen"){ setTab("unseen"); MAIL.openList = null; } if(id){ setTab("all_v"); setSel(id); } };
@@ -82458,6 +82497,13 @@ function MailScreen({ user }){
     return ()=>{ stop(); MAIL.subs.delete(f); if(MAIL.openFn) MAIL.openFn = null; }; },[user && user.username]);
   const m = sel && rows ? rows.find(x=>x.id===sel) : null;
   useEffect(()=>{ let live = true; setPosted(null); if(m) mailPostedTo(m).then(p=>{ if(live) setPosted(p); }); return ()=>{ live = false; }; },[sel, m && (m.card_ids||[]).join(","), (MAIL.unseen||[]).length]);
+  const [bodyErr,setBodyErr] = useState("");
+  useEffect(()=>{ if(!m) return; let live = true; setBodyErr("");   // 2026-12-21T12:00:00Z: bodies of the open thread only
+    const th = rows ? rows.filter(x=> x.id===m.id || (m.thread_key && x.thread_key===m.thread_key)).sort((a,b)=>String(a.received_at).localeCompare(String(b.received_at))) : [];
+    const ids = th.filter((x,i)=> open[x.id]!=null ? open[x.id] : (x.id===m.id || i===th.length-1)).map(x=>x.id).filter(i=>typeof i==="number" || /^\d+$/.test(String(i)));   // only the mails shown open
+    const put = ()=> setRows(rs=>{ if(!rs) return rs; let ch = false; const out = rs.map(r=>{ const b = MAIL_BODY.get(Number(r.id)); if(b && r.body_html===undefined && r.body_text===undefined){ ch = true; return { ...r, ...b }; } return r; }); return ch ? out : rs; });
+    put(); mailBodies(ids).then(ch=>{ if(live && ch) put(); }).catch(e=>{ if(live) setBodyErr("Could not read this mail's text: "+(e.message||e)+" — press ↻ Refresh."); });
+    return ()=>{ live = false; }; },[m && m.id, rows ? rows.length : 0, JSON.stringify(open)]);
   if(rows==null) return h("div",{style:{padding:20,color:colors.muted}},"Loading mail…");
   const has = (p)=> all || posts.includes(p);
   const bankBoxes = (MAIL.boxes||[]).filter(b=>b && b.active!==false && b.list==="bank_admin");   // 2026-12-20T19:00:00Z: by the grid (finance@), not hard-coded posts
@@ -82546,6 +82592,7 @@ function MailScreen({ user }){
     x.is_test?h(React.Fragment,{key:"t"},chip("TEST","#8a6100")):null, (x.status==="not_for_action" && x.done_by==="Junk filter")?h(React.Fragment,{key:"j"},chip("🗑 junk filter","#7a7a7a")):null, unseenIds.has(Number(x.id))?h(React.Fragment,{key:"u"},chip("not seen by you","#c0392b")):null];
   const thread = m ? rows.filter(x=> x.id===m.id || (m.thread_key && x.thread_key===m.thread_key)).sort((a,b)=>String(a.received_at).localeCompare(String(b.received_at))) : [];
   const isOpen = (x, i)=> open[x.id]!=null ? open[x.id] : (x.id===m.id || i===thread.length-1);
+
   const POSTS_GIVE = [MAIL_P.sonia, MAIL_P.ramesh, MAIL_P.bank[0], MAIL_P.vp, MAIL_P.head];
   const actBtn = (t, on, st, tid)=> h("button",{"data-testid":tid,disabled:busy,onClick:on,style:{...btnSmall,borderRadius:16,padding:"4px 12px",...(st||{})}},t);
   const canSend = mail3SendBoxes(user).length>0;   // 2026-12-20T11:00:00Z Part 3: Gmail look, Compose, Reply
@@ -82649,7 +82696,7 @@ function MailScreen({ user }){
                   h("div",{style:{fontSize:12,color:colors.muted,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}, o ? "<"+(x.from_addr||"")+"> to "+(x.to_addrs||(x.boxes||[]).join(", "))+(x.cc_addrs?" · cc "+x.cc_addrs:"") : String(x.snippet||"").slice(0,140))),
                 h("span",{style:{marginLeft:"auto",fontSize:12,color:colors.muted,whiteSpace:"nowrap"}}, fmtDMYTime(x.received_at))),
               o ? h("div",{style:{margin:"10px 0 0 44px"}},
-                h(MailHtml,{ html:x.body_html, text:x.body_text||x.snippet }),
+                (x.body_html===undefined && x.body_text===undefined) ? h("div",{"data-testid":"mail-body-loading",style:{fontSize:12.5,color:colors.muted}}, bodyErr || "Loading the mail…") : h(MailHtml,{ html:x.body_html, text:x.body_text||x.snippet }),
                 (x.attachments||[]).length ? h("div",{style:{display:"flex",gap:10,flexWrap:"wrap",marginTop:12}}, x.attachments.map((a,j)=>
                   h("a",{key:j,href:a.drive_url||undefined,target:"_blank",rel:"noopener",title:a.drive_url?"Opens the Drive preview (Download / Print inside it)":(a.error||"Not in Drive yet"),
                     onClick:e=>{ if(!a.drive_url) e.preventDefault(); },
