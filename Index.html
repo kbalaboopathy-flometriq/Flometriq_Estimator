@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-20T23:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-21T04:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4051,12 +4051,20 @@ const driveDaysLeft = (st)=>{ if(!st || !st.key_expires_on) return null; const d
 function driveOn(st){ return !!(st && st.ok && st.connected && !st.emergency && !(DRIVE.err && (DRIVE.err.code==="KEY"||DRIVE.err.code==="RECONNECT")) && !(driveDaysLeft(st)!==null && driveDaysLeft(st)<0)); }
 function driveOffWhy(st){
   if(!st || !st.ok) return (st && st.why) || "The Drive server is not reachable.";
-  if(!st.connected) return "The Drive is not connected yet (Grid setup › Drive).";
+  if(!st.connected) return "The Drive is not connected yet (Drive › Drive setup).";
   if(st.emergency) return "The old way is switched on"+(st.emergency_by?" by "+st.emergency_by:"")+" — paste a link as before.";
   if(DRIVE.err) return DRIVE.err.why;
-  if(driveDaysLeft(st)!==null && driveDaysLeft(st)<0) return "The Drive key expired on "+st.key_expires_on+". A Super Admin must renew it (Grid setup › Drive).";
+  if(driveDaysLeft(st)!==null && driveDaysLeft(st)<0) return "The Drive key expired on "+st.key_expires_on+". A Super Admin must renew it (Drive › Drive setup).";
   return "";
 }
+// 2026-12-21T04:00:00Z DRIVE SPLIT: where the 📁 Drive window starts (Browse from) is separate from where customer documents are saved
+// (the Customer documents folder = the server's root_path). Kept in grid_settings_tbl "drive_browse"; "" = the top of the Drive.
+const VAULT_ROOT = "App_History_Audit_Vault";   // the History / Audit vault — a root folder of the Drive, Super Admins only
+let DRIVE_BROWSE = null;
+async function driveBrowseFrom(force){ if(DRIVE_BROWSE!==null && !force) return DRIVE_BROWSE;
+  try{ const { data } = await sb.from("grid_settings_tbl").select("val").eq("key","drive_browse").maybeSingle(); DRIVE_BROWSE = String((data && data.val && data.val.path) || ""); }catch(e){ DRIVE_BROWSE = ""; }
+  return DRIVE_BROWSE; }
+const driveIsVault = (x)=>{ const n = String((x && x.name)||""), pth = String((x && x.path)||""); return n===VAULT_ROOT || pth===VAULT_ROOT || pth.indexOf(VAULT_ROOT+"/")===0 || pth.indexOf("/"+VAULT_ROOT)>=0; };
 const driveIsMsLink = (u)=>{ try{ return /(^|\.)onedrive\.live\.com$|(^|\.)1drv\.ms$/i.test(new URL(String(u||"")).hostname); }catch(e){ return false; } };
 const driveSize = (n)=> !n ? "" : n<1024 ? n+" B" : n<1048576 ? (n/1024).toFixed(0)+" KB" : (n/1048576).toFixed(1)+" MB";
 const driveCleanName = (s)=> String(s||"").replace(/[\\/:*?"<>|#%]+/g," ").replace(/\s+/g," ").trim().replace(/[. ]+$/,"");
@@ -4335,13 +4343,15 @@ function DriveWindow({ user, startPath, startId, mode, saveFile, saveName, onSav
     setBusy("");
     if(!r.ok){ say("bad", r.why); return; }
     if(r.missing){ say("warn", "That folder isn't in the Drive yet. It is made when the first file is saved there."); if(!cur) load({ path:"" }); return; }
+    if(!sa && (driveIsVault(r.folder) || driveIsVault({ path:[r.folder && r.folder.path, r.folder && r.folder.name].filter(Boolean).join("/") }))){ say("bad","That folder is for the Super Admins only."); if(!cur) load({ path:"" }); return; }   // 2026-12-21T04:00:00Z vault
+    if(!sa) r.items = (r.items||[]).filter(x=>!driveIsVault(x));
     if(push && cur) setHist(hh=>[...hh, cur.folder]);
     setCur({ folder:r.folder, items:r.items.sort((a,b)=> (b.folder-a.folder) || String(a.name).localeCompare(String(b.name))) });
     setTree(t=>({ ...t, [r.folder.id]:r.items.filter(x=>x.folder) }));
   },[cur]);
   useEffect(()=>{ (async()=>{ const s = await driveStatus(true); setSt(s);
     if(!s.ok || !s.connected){ say("bad", driveOffWhy(s)); return; }
-    const r = await driveCall("list", { path:"" }); if(r.ok) setTree(t=>({ ...t, __root:r.items.filter(x=>x.folder), [r.folder.id]:r.items.filter(x=>x.folder) }));
+    const r = await driveCall("list", { path:"" }); if(r.ok){ const fo = r.items.filter(x=>x.folder && (sa || !driveIsVault(x))); setTree(t=>({ ...t, __root:fo, [r.folder.id]:fo })); }
     load(startId ? { id:startId } : { path:startPath||"" }); })(); },[]);   // eslint-disable-line
   const crumbs = useMemo(()=>{ if(!cur || !cur.folder.parentId) return []; const p = [cur.folder.path, cur.folder.name].filter(Boolean).join("/"); return p ? p.split("/") : []; },[cur]);
   const goCrumb = (i)=> load({ path:crumbs.slice(0,i+1).join("/") }, true);
@@ -4369,7 +4379,7 @@ function DriveWindow({ user, startPath, startId, mode, saveFile, saveName, onSav
   const saveHere = async()=>{ if(!cur || !saveFile) return; const n = driveCleanName(name); if(!n){ alert("Give the file a name."); return; }
     setBusy("Saving…"); const r = await driveUpload(saveFile, { folderId:cur.folder.id, name:n }, p=>setBusy("Saving — "+p+"%")); setBusy("");
     if(!r.ok){ say("bad", r.why); return; } if(onSaved) onSaved(r.item); };
-  const search = async()=>{ if(q.trim().length<2) return; setBusy("Searching…"); const r = await driveCall("search", { q:q.trim() }); setBusy(""); if(!r.ok){ say("bad", r.why); return; } setFound(r.items); };
+  const search = async()=>{ if(q.trim().length<2) return; setBusy("Searching…"); const r = await driveCall("search", { q:q.trim() }); setBusy(""); if(!r.ok){ say("bad", r.why); return; } setFound(sa ? r.items : (r.items||[]).filter(x=>!driveIsVault(x))); };
   const onDrop = (e, folder)=>{ e.preventDefault(); e.stopPropagation(); setDragOver(false);
     const drag = e.dataTransfer.getData("text/drive-item");
     if(drag){ try{ const it = JSON.parse(drag); const to = folder || null; if(to && to.id!==it.id && to.id!==it.parentId) doMove(it, to.id); }catch(x){} return; }
@@ -4379,7 +4389,7 @@ function DriveWindow({ user, startPath, startId, mode, saveFile, saveName, onSav
       h("div",{ onClick:()=>load({ id:f.id }, true), onDragOver:e=>e.preventDefault(), onDrop:e=>onDrop(e, f),
         style:{ display:"flex", alignItems:"center", gap:4, padding:"3px 4px 3px "+(4+depth*12)+"px", cursor:"pointer", fontSize:12, borderRadius:4, whiteSpace:"nowrap",
           background:cur && cur.folder.id===f.id ? "#dbe9df" : "transparent" } },
-        h("span",{ onClick:async e=>{ e.stopPropagation(); if(!isOpen && !kids){ const r = await driveCall("list", { id:f.id }); if(r.ok) setTree(t=>({ ...t, [f.id]:r.items.filter(x=>x.folder) })); } setOpen(o=>({ ...o, [f.id]:!isOpen })); },
+        h("span",{ onClick:async e=>{ e.stopPropagation(); if(!isOpen && !kids){ const r = await driveCall("list", { id:f.id }); if(r.ok) setTree(t=>({ ...t, [f.id]:r.items.filter(x=>x.folder && (sa || !driveIsVault(x))) })); } setOpen(o=>({ ...o, [f.id]:!isOpen })); },
           style:{ width:12, color:colors.muted, fontSize:10 } }, f.items===0 ? "" : isOpen ? "▾" : "▸"),
         "📁 ", h("span",{ style:{ overflow:"hidden", textOverflow:"ellipsis" } }, f.name)),
       isOpen && kids ? kids.map(k=>h(TreeNode,{ key:k.id, f:k, depth:depth+1 })) : null); };
@@ -4705,6 +4715,7 @@ function DriveScreen({ user }){
   const reload = async()=>{ const s = await driveStatus(true); setSt(s); setHead(!!(s.me && (s.me.head || s.me.sa))); };
   useEffect(()=>{ reload(); },[]);
   const sa = user?.role==="super_admin", th = !!(st && st.me && st.me.techHead);
+  const [bf,setBf] = useState(null); useEffect(()=>{ driveBrowseFrom(true).then(p=>setBf(!sa && driveIsVault({ path:p }) ? "" : p)); },[]);
   const toggleOld = async()=>{ const on = !st.emergency; const why = prompt(on ? "Switch the OLD WAY on? Everyone pastes links again instead of saving to the Drive. Use it only if the Drive is not working.\n\nWhy?" : "Switch the old way off? Saving goes back through the Drive.\n\nWhy?"); if(!why || why.trim().length<3) return;
     const r = await driveCall("emergency", { on, reason:why.trim() }); if(!r.ok){ alert(r.why); return; } await reload(); };
   return h("div",{ style:{ padding:"12px 16px" } },
@@ -4714,7 +4725,7 @@ function DriveScreen({ user }){
       head ? h("button",{ onClick:()=>setMk("drive_fix"), style:btnSmall },"🔑 Give a Correction code") : null,
       sa ? h("button",{ onClick:()=>setMk("drive_unblock"), style:btnSmall },"🔓 Give a Drive unblock code") : null,
       (sa || th) && st && st.connected ? h("button",{ onClick:toggleOld, style:{ ...btnSmall, color:st.emergency?"#166534":"#a3312a", borderColor:st.emergency?"#166534":"#a3312a" } }, st.emergency ? "✓ Switch the old way OFF" : "⚠ Emergency: use the old way") : null),
-    h(DriveWindow,{ user, mode:"browse", startPath:st && st.root_path ? "" : "", embedded:true }),
+    bf===null ? h("div",{ style:{ color:colors.muted, fontSize:12.5 } },"Opening the Drive…") : h(DriveWindow,{ user, mode:"browse", startPath:bf, embedded:true }),   // 2026-12-21T04:00:00Z: Browse from (Drive setup)
     mk ? h(DriveCodeMaker,{ user, kind:mk, onClose:()=>setMk(null) }) : null);
 }
 
@@ -4724,13 +4735,16 @@ function GridDriveScreen({ user }){
   const [st,setSt] = useState(null); const [f,setF] = useState(null); const [dirty,setDirty] = useState(false); const [msg,setMsg] = useState(null); const [busy,setBusy] = useState("");
   const [guide,setGuide] = useState(false); const [log,setLog] = useState(null); const [pickRoot,setPickRoot] = useState(false); const [test,setTest] = useState(null);
   const [links,setLinks] = useState(null); const [lq,setLq] = useState("");   // 2026-12-10T10:00:00Z: customer → folder links
-  const load = async()=>{ const s = await driveStatus(true); setSt(s); if(s.ok) setF({ root:s.root_path||"", per_hour:s.limits.per_hour, per_day:s.limits.per_day, exp:s.key_expires_on||"" }); setDirty(false); };
+  const [pickBrowse,setPickBrowse] = useState(false);   // 2026-12-21T04:00:00Z Drive split
+  const load = async()=>{ const s = await driveStatus(true); setSt(s); const bfrom = await driveBrowseFrom(true); if(s.ok) setF({ root:s.root_path||"", browse:bfrom, per_hour:s.limits.per_hour, per_day:s.limits.per_day, exp:s.key_expires_on||"" }); setDirty(false); };
   useEffect(()=>{ load(); },[]);
-  if(!sa) return h("div",{ style:{ padding:20 } },"Grid setup is for the Super Admins ("+saNamesTxt()+").");
+  if(!sa) return h("div",{ style:{ padding:20 } },"This screen is for the Super Admins ("+saNamesTxt()+").");
   if(!st) return h("div",{ style:{ padding:20, color:colors.muted } },"Reading the Drive settings…");
   const set = (k,v)=>{ setF(o=>({ ...o, [k]:v })); setDirty(true); setMsg(null); };
   const save = async()=>{ setBusy("Saving…");
     const r = await driveCall("settings", { root_path:f.root, limits:{ per_hour:f.per_hour, per_day:f.per_day } });
+    if(r.ok && String(f.browse||"")!==String(DRIVE_BROWSE||"")){ const { error } = await sb.from("grid_settings_tbl").upsert({ key:"drive_browse", val:{ path:String(f.browse||"").replace(/^\/+|\/+$/g,"") }, updated_by:user.username, updated_at:new Date().toISOString() }, { onConflict:"key" });
+      if(error){ setBusy(""); setMsg({ tone:"bad", text:"Browse from not saved: "+error.message }); return; } try{ await logAudit("UPDATE","grid_settings_tbl","drive_browse","Drive › Browse from: "+(f.browse||"top of the Drive"), user.username); }catch(e){} }
     if(r.ok && f.exp && f.exp!==st.key_expires_on){ const r2 = await driveCall("set_expiry", { date:f.exp }); if(!r2.ok){ setBusy(""); setMsg({ tone:"bad", text:r2.why }); return; } }
     setBusy(""); if(!r.ok){ setMsg({ tone:"bad", text:r.why }); return; } setMsg({ tone:"ok", text:"✓ Saved." }); await load(); };
   const connect = async()=>{ const r = await driveCall("connect"); if(!r.ok){ alert(r.why); return; } window.open(r.url, "_blank"); setMsg({ tone:"info", text:"A Microsoft sign-in opened in a new tab. Sign in as the company Drive account and approve. Then come back and press ↻." }); };
@@ -4740,7 +4754,7 @@ function GridDriveScreen({ user }){
   const row = (label, req, body, help)=> h("tr",null, h("th",{ style:{ textAlign:"left", padding:"8px 10px", background:"#f4f2ea", border:"1px solid "+colors.border, width:"30%", fontSize:13, verticalAlign:"top" } }, label, req ? h("span",{ style:{ color:"#c9372c" } }," *") : null),
     h("td",{ style:{ padding:"8px 10px", border:"1px solid "+colors.border, fontSize:12.5 } }, body, help ? h("div",{ style:{ fontSize:11.5, color:colors.muted, marginTop:3 } }, help) : null));
   return h("div",{ style:{ padding:"14px 18px", maxWidth:980 } },
-    h("div",{ style:{ fontSize:18, fontWeight:700 } },"📁 Grid setup — Drive"),
+    h("div",{ style:{ fontSize:18, fontWeight:700 } },"⚙ Drive setup"),
     h("div",{ style:{ fontSize:12.5, color:colors.muted, margin:"3px 0 12px" } },"The company Drive, reached only through the app. Every open, save, move and delete is logged."),
     msg ? h(DriveMsg,{ tone:msg.tone }, msg.text) : null,
     h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff" } }, h("tbody",null,
@@ -4751,13 +4765,15 @@ function GridDriveScreen({ user }){
           days===null ? null : h("b",{ style:{ marginLeft:10, color:days<0?colors.danger:days<=7?"#a3312a":days<=30?"#854f0b":"#166534" } }, days<0 ? "EXPIRED "+(-days)+" days ago" : days+" days left"),
           h("button",{ onClick:()=>setGuide(true), style:{ ...btnSmall, marginLeft:10 } },"📘 Renew Drive key — step by step")),
         "The Microsoft key (client secret) lasts 24 months. The Super Admins get a notice 30 days before and a siren every "+GRID.sirenH+" hours from 7 days before. When you renew, put the new date here."),
-      row("Top folder for customer documents", true, h("span",{ style:{ display:"flex", gap:6 } }, h("input",{ value:f?f.root:"", onChange:e=>set("root", e.target.value), style:{ ...inputStyle, flex:1 } }), h("button",{ onClick:()=>setPickRoot(true), style:btnSmall },"Pick…")),
-        "Customer documents are saved under: this folder › Customer (as in CRM) › Contract or Quotation › number › document › Rev0-Out / Rev0-In …"),
+      row("Browse from", false, h("span",{ style:{ display:"flex", gap:6 } }, h("input",{ value:f?f.browse:"", onChange:e=>set("browse", e.target.value), placeholder:"(top of the Drive)", style:{ ...inputStyle, flex:1 } }), h("button",{ onClick:()=>setPickBrowse(true), style:btnSmall },"Pick…"), h("button",{ onClick:()=>set("browse",""), style:btnSmall },"Top")),
+        "Where the 📁 Drive window opens for everyone. Empty = the top of the Drive, so every folder can be opened through the app. The "+VAULT_ROOT+" folder is hidden from everyone but the Super Admins."),
+      row("Customer documents folder", true, h("span",{ style:{ display:"flex", gap:6 } }, h("input",{ value:f?f.root:"", onChange:e=>set("root", e.target.value), style:{ ...inputStyle, flex:1 } }), h("button",{ onClick:()=>setPickRoot(true), style:btnSmall },"Pick…")),
+        "Customer documents are saved under: this folder › Customer (as in CRM) › Contract or Quotation › number › document › Rev0-Out / Rev0-In … Customers already linked save by their folder, wherever this points; it is where a new customer's folder is looked for."),
       row("Opening limits", true, h("span",null, h("input",{ type:"number", min:1, max:500, value:f?f.per_hour:20, onChange:e=>set("per_hour", e.target.value), style:{ ...inputStyle, width:80 } })," files an hour · ",
           h("input",{ type:"number", min:1, max:2000, value:f?f.per_day:50, onChange:e=>set("per_day", e.target.value), style:{ ...inputStyle, width:80 } })," files a day"),
         "Past the limit, or after hours (11 pm – 3 am daily, Sunday 3 pm to Monday 3 am), a person is stopped and the Super Admins get a bell. Super Admins are not exempt. A Drive unblock code (Drive tab) lets one person through for 2 hours."),
       row("Emergency (old way)", false, st.emergency ? h("b",{ style:{ color:colors.danger } },"ON — switched by "+(st.emergency_by||"?")) : "Off", "A Super Admin or the Technical Head switches it from the Drive tab. While it is on, documents are pasted as links instead of saved to the Drive."),
-      row("Who may do what", false, h("div",{ style:{ lineHeight:1.6 } }, "Everyone signed in: browse, open, save, make folders (no folder locks yet — the who-opens-which-folder grid comes later).", h("br"),
+      row("Who may do what", false, h("div",{ style:{ lineHeight:1.6 } }, "Everyone signed in: browse, open, save, make folders. Only the "+VAULT_ROOT+" folder is hidden (Super Admins only). Folder access by post — who opens which folder — comes later.", h("br"),
         "Rename / move: the person who saved it, their head of department, a Super Admin, or anyone with a Correction code.", h("br"), "Delete (to the recycle bin): Super Admins only.")))),
     h("div",{ style:{ marginTop:12, display:"flex", gap:10, alignItems:"center" } },
       h("button",{ disabled:!dirty || !!busy, onClick:save, style:{ ...btnPrimary, opacity:(!dirty||busy)?.5:1 } }, busy || (dirty ? "Save" : "Saved ✓")),
@@ -4776,6 +4792,7 @@ function GridDriveScreen({ user }){
         h("td",{ style:{ padding:"3px 6px", whiteSpace:"nowrap" } }, fmtDMYTime(r.at)), h("td",{ style:{ padding:"3px 6px" } }, r.username), h("td",{ style:{ padding:"3px 6px", fontWeight:600 } }, r.action),
         h("td",{ style:{ padding:"3px 6px" } }, [r.path, r.name].filter(Boolean).join(" › ")), h("td",{ style:{ padding:"3px 6px", color:colors.muted } }, r.note||"")))))) : null,
     guide ? h(DriveKeyGuide,{ user, st, onClose:()=>{ setGuide(false); load(); } }) : null,
+    pickBrowse ? h(DriveWindow,{ user, mode:"folder", startPath:f.browse||"", onClose:()=>setPickBrowse(false), onPicked:fo=>{ setPickBrowse(false); set("browse", [fo.path, fo.name].filter(Boolean).join("/")); } }) : null,
     pickRoot ? h(DriveWindow,{ user, mode:"folder", startPath:f.root, onClose:()=>setPickRoot(false), onPicked:fo=>{ setPickRoot(false); set("root", [fo.path, fo.name].filter(Boolean).join("/")); } }) : null);
 }
 
@@ -4838,7 +4855,7 @@ function DriveExpiryWatch({ user, onOpen }){
   if(!broken && (days===null || days>30)) return null;
   const red = broken || days<=7;
   const text = broken ? "🚨 Drive: "+(DRIVE.err.code==="KEY" ? "key expired / wrong" : "reconnect needed") : days<0 ? "🚨 Drive key EXPIRED" : "🔑 Drive key expires in "+days+" day"+(days===1?"":"s");
-  return h("button",{ onClick:onOpen, title:"Open Grid setup › Drive — the renewal guide is there", style:{ border:"1px solid "+(red?"#a3312a":"#c99a2e"), background:red?"#fdecea":"#fff4d6", color:red?"#a3312a":"#854f0b",
+  return h("button",{ onClick:onOpen, title:"Open Drive › Drive setup — the renewal guide is there", style:{ border:"1px solid "+(red?"#a3312a":"#c99a2e"), background:red?"#fdecea":"#fff4d6", color:red?"#a3312a":"#854f0b",
     borderRadius:6, padding:"4px 9px", fontSize:12, fontWeight:700, cursor:"pointer", whiteSpace:"nowrap", animation:red?"pulse 1.4s infinite":"none" } }, text);
 }
 
@@ -4850,7 +4867,7 @@ function GridSetupScreen({ user }){
   useEffect(()=>{ (async()=>{ try{ const { data, error } = await sb.from("grid_settings_tbl").select("*").eq("key","timings").maybeSingle();
       if(error){ if(/grid_settings_tbl|does not exist|schema cache/i.test(error.message||"")) setMissing(true); return; }
       if(data && data.val){ setV(x=>({ ...x, ...data.val })); setLast(data); } }catch(e){} })(); },[]);
-  if(!isSA) return h("div",{ style:{ padding:20 } },"Grid setup is for the Super Admins ("+saNamesTxt()+").");
+  if(!isSA) return h("div",{ style:{ padding:20 } },"This screen is for the Super Admins ("+saNamesTxt()+").");
   const set = (k, x)=>{ setV(o=>({ ...o, [k]:x })); setDirty(true); setMsg(""); };
   const save = async()=>{
     const val = { sirenH:gridClamp(v.sirenH,1,12,2), beatMin:gridClamp(v.beatMin,5,60,30), idleMin:gridClamp(v.idleMin,10,240,30) };
@@ -4859,7 +4876,7 @@ function GridSetupScreen({ user }){
     setBusy(false);
     if(error){ setMsg(/grid_settings_tbl|does not exist|schema cache/i.test(error.message||"") ? "✗ Not saved — run structure_email_build_2026-12-10.sql in Supabase (both companies) first, then press Save again." : "✗ Not saved: "+error.message); return; }
     Object.assign(GRID, val); try{ localStorage.setItem("grid_timings", JSON.stringify(val)); }catch(e){}
-    try{ await logAudit("UPDATE","grid_settings_tbl","timings","Grid setup timings: sirens every "+val.sirenH+" h · still-here signal every "+val.beatMin+" min · sign-out after "+val.idleMin+" min idle", user.username); }catch(e){}
+    try{ await logAudit("UPDATE","grid_settings_tbl","timings","Timings: sirens every "+val.sirenH+" h · still-here signal every "+val.beatMin+" min · sign-out after "+val.idleMin+" min idle", user.username); }catch(e){}
     setV(val); setDirty(false); setLast({ updated_by:user.username, updated_at:new Date().toISOString() });
     setMsg("✓ Saved. Each person gets the new timings at their next sign-in."); };
   const row = (label, k, unit, lo, hi, help)=> h("tr",null,
@@ -4868,7 +4885,7 @@ function GridSetupScreen({ user }){
       h("input",{ type:"number", min:lo, max:hi, value:v[k], onChange:e=>set(k, e.target.value), style:{ width:80, padding:"5px 7px", border:"1px solid "+colors.border, borderRadius:5, fontSize:13 } }), " ", unit,
       h("div",{ style:{ fontSize:11.5, color:colors.muted, marginTop:3 } }, help)));
   return h("div",{ style:{ padding:"14px 18px", maxWidth:900 } },
-    h("div",{ style:{ fontSize:18, fontWeight:700 } },"⏱ Grid setup — Timings"),
+    h("div",{ style:{ fontSize:18, fontWeight:700 } },"⏱ Timings"),
     h("div",{ style:{ fontSize:12.5, color:colors.muted, margin:"3px 0 12px" } },"The app works like email: everything is read at sign-in and when someone presses ↻ Refresh. Nothing re-reads by itself in the day."),
     missing ? h("div",{ style:{ background:"#fff7e0", border:"1px solid #ecc977", borderRadius:6, padding:"8px 11px", fontSize:12.5, marginBottom:10 } },"The settings table is not there yet. Run structure_email_build_2026-12-10.sql in Supabase (both companies); until then the defaults below are used.") : null,
     h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff" } }, h("tbody",null,
@@ -4876,7 +4893,7 @@ function GridSetupScreen({ user }){
       row("Still-here signal", "beatMin", "minutes", 5, 60, "How often an open tab tells the server it is still in use (keeps the two-tabs-per-login rule). Default 30 minutes."),
       row("Sign out after no use", "idleMin", "minutes", 10, 240, "The app signs a person out (closing My Day and every screen) after this long without a click or key. Default 30 minutes."),
       h("tr",null, h("th",{ style:{ textAlign:"left", padding:"8px 10px", background:"#f4f2ea", border:"1px solid "+colors.border, fontSize:13 } },"Night jobs"),
-        h("td",{ style:{ padding:"8px 10px", border:"1px solid "+colors.border, fontSize:12.5 } },"Once a day, carried by the first sign-in after midnight until the server job comes. See Grid setup › 🔄 Background jobs for each job and its last run.")),
+        h("td",{ style:{ padding:"8px 10px", border:"1px solid "+colors.border, fontSize:12.5 } },"Once a day, carried by the first sign-in after midnight until the server job comes. See Maintenance › 🔄 Background jobs for each job and its last run.")),
       h("tr",null, h("th",{ style:{ textAlign:"left", padding:"8px 10px", background:"#f4f2ea", border:"1px solid "+colors.border, fontSize:13 } },"Server clock check"),
         h("td",{ style:{ padding:"8px 10px", border:"1px solid "+colors.border, fontSize:12.5 } },"At sign-in only.")))),
     h("div",{ style:{ marginTop:12, display:"flex", gap:10, alignItems:"center" } },
@@ -5218,32 +5235,19 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
   groups.push({ label:"Attendance", tabs:[{key:"att_hub",label:"Attendance"}] });   // 2026-11-13T08:00: one button — daily report, attendance, holidays
   if(isAdmin || isHrAdmin) groups.push({ label:"HR", tabs:[{key:"hr_home",label:"HR"},{key:"task_handover",label:"Hand Over Work"},{key:"calendar",label:"Calendar"}] });   // 2026-11-29T16:00:00Z HR & Payroll and the chart are inside HR   // 178
   groups.push(setupGroup);
-  if(!IS_LEVAFLOW_SITE) groups.push({ label:"Drive", tabs:[{key:"drive",label:"📁 Drive"}] });   // 2026-12-10T08:00:00Z Drive build
-  if(isSuperAdmin) groups.push({ label:"Grid setup", tabs:[{key:"grid_setup",label:"⏱ Timings"},...(IS_LEVAFLOW_SITE?[]:[{key:"grid_drive",label:"📁 Drive setup"}]),{key:"sweeps",label:"🔄 Background jobs"},{key:"struct_check",label:"🧱 Structure check"},{key:"rights_grid",label:"Rights Grid"},{key:"grid_mail",label:"✉ Mail"},{key:"mail_boxes",label:"📮 Mailboxes"}] });   // 2026-12-18T15:00:00Z ✉ Mail   // 2026-12-10T06:00:00Z
-  if(isAdmin) {
-    groups.push({ label:"Admin", subgroups:[
-      { label:"Health", tabs:[...(isSuperAdmin?[]:[{key:"sweeps",label:"🔄 Background jobs & health alarm"}]),...(isSuperAdmin?[{key:"siren_esc",label:"🚨 Siren escalations"}]:[])] },   // 2026-12-10T06:00:00Z: Super Admins find it in Grid setup   // 2026-11-26T10:00:00Z · 2026-11-27T07:00:00Z
-      { label:"Access control", tabs:[
-        {key:"users",label:"Users"},
-        ...(isSuperAdmin?[{key:"access",label:"Access"},{key:"company_config",label:"Company configuration"}]:[]),   // 2026-12-10T06:00:00Z: Rights Grid → Grid setup   // 2026-12-01T10:00:00Z   // 2026-10-28T08:00:00Z / 2026-10-30T08:00:00Z
-        {key:"permissions",label:"Permissions"},
-        ...(isSuperAdmin?[{key:"deletion_codes",label:"Deletion Codes"}]:[]),
-        {key:"authorization_codes",label:"Authorization Codes"},
-      ]},
-      { label:"Logs", tabs:[
-        {key:"login_history",label:"Login History"},
-        {key:"audit_log",label:"Audit Log"},
-        ...(isSuperAdmin?[{key:"activity_report",label:"Activity & Risk Report"}]:[]),   // 224
-        ...(isSuperAdmin?[{key:"delete_activity_report",label:"Delete Activity Report"}]:[]),
-        ...(isSuperAdmin?[{key:"save_fails",label:"Save Failures"}]:[]),   // 2026-11-13T06:00
-        ...(isSuperAdmin?[{key:"integrity_log",label:"Integrity Log"}]:[]),   // 2026-12-01T03:00:00Z
-      ]},
-      { label:"Data", tabs:[
-        {key:"data_backup",label:"Data Backup"},
-        {key:"abandoned_quotes_cleanup",label:"Abandoned Quotes Cleanup"},
-      ]},
-    ]});
-  }
+  // 2026-12-21T04:00:00Z MENUS: "Grid setup" is gone — Drive, Email, Permissions and Maintenance are menus of their own.
+  // Maintenance is for the Super Admins only (Incidents live there now). Admins who are not Super Admins keep a read-only Logs menu.
+  if(!IS_LEVAFLOW_SITE) groups.push({ label:"Drive", tabs:[{key:"drive",label:"📁 Drive"},...(isSuperAdmin?[{key:"grid_drive",label:"⚙ Drive setup"}]:[])] });   // 2026-12-10T08:00:00Z Drive build
+  if(isSuperAdmin) groups.push({ label:"Email", tabs:[{key:"grid_mail",label:"✉ Mail settings"},{key:"mail_boxes",label:"📮 Mailboxes"}] });   // 2026-12-18T15:00:00Z ✉ Mail
+  if(isSuperAdmin) groups.push({ label:"Permissions", tabs:[{key:"rights_grid",label:"Rights Grid"},{key:"access",label:"Access"},{key:"permissions",label:"Permissions"},{key:"deletion_codes",label:"Deletion Codes"},{key:"authorization_codes",label:"Authorization Codes"}] });
+  if(isSuperAdmin) groups.push({ label:"Maintenance", subgroups:[
+      { label:"Health", tabs:[{key:"incidents",label:"🚨 Incidents"},{key:"sweeps",label:"🔄 Background jobs"},{key:"struct_check",label:"🧱 Structure check"},{key:"siren_esc",label:"🚨 Siren escalations"}] },
+      { label:"Integrity", tabs:[{key:"integrity_log",label:"Integrity Log"},{key:"save_fails",label:"Save Failures"}] },
+      { label:"Logs", tabs:[{key:"login_history",label:"Login History"},{key:"audit_log",label:"Audit Log"},{key:"activity_report",label:"Activity & Risk Report"},{key:"delete_activity_report",label:"Delete Activity Report"}] },
+      { label:"Data", tabs:[{key:"data_backup",label:"Data Backup"},{key:"abandoned_quotes_cleanup",label:"Abandoned Quotes Cleanup"},...(IS_LEVAFLOW_SITE?[]:[{key:"vaults",label:"🗄 Vaults"}])] },
+      { label:"Settings", tabs:[{key:"grid_setup",label:"⏱ Timings"}] } ]});
+  if(isSuperAdmin) groups.push({ label:"Admin", subgroups:[ { label:"Admin", tabs:[{key:"users",label:"Users"},{key:"company_config",label:"Company configuration"}] } ]});   // 2026-12-01T10:00:00Z
+  if(isAdmin && !isSuperAdmin) groups.push({ label:"Logs", tabs:[{key:"login_history",label:"Login History (read only)"},{key:"audit_log",label:"Audit Log (read only)"}] });   // 2026-12-21T04:00:00Z: read only, no vault
 
   const allTabsOf = g => g.tabs || g.subgroups.flatMap(sg=>sg.tabs);
   const groupIsActive = g => allTabsOf(g).some(t=>t.key===active);
@@ -5268,7 +5272,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
     const k = g.tabs ? { ...g, tabs:g.tabs.filter(t=>modGrants(t.key)) } : { ...g, subgroups:g.subgroups.map(sg=>({ ...sg, tabs:sg.tabs.filter(t=>modGrants(t.key)) })).filter(sg=>sg.tabs.length) };
     return (k.tabs ? k.tabs.length : k.subgroups.length) ? k : null; }).filter(Boolean)
     .filter(g=>g.label!=="Admin" || isSuperAdmin)
-    .concat(!isSuperAdmin && isCodeAdmin(user) ? [{ label:"Admin", subgroups:[{ label:"Codes", tabs:[{key:"authorization_codes",label:"Authorization Codes"},{key:"deletion_codes",label:"Deletion Codes"}] }] }] : []);   // 2026-10-30T12:00:00Z
+    .concat(!isSuperAdmin && isCodeAdmin(user) ? [{ label:"Permissions", subgroups:[{ label:"Codes", tabs:[{key:"authorization_codes",label:"Authorization Codes"},{key:"deletion_codes",label:"Deletion Codes"}] }] }] : []);   // 2026-10-30T12:00:00Z
   // 2026-11-15T11:00:00Z: Orders & Money under Reports and Order Status, only for its four posts
   { const strip = (g)=> g.tabs ? { ...g, tabs:g.tabs.filter(t=>t.key!=="orders_money" && !OM_KEYS.includes(t.key)) } : { ...g, subgroups:g.subgroups.map(sg=>({ ...sg, tabs:sg.tabs.filter(t=>t.key!=="orders_money" && !OM_KEYS.includes(t.key)) })) };   // 2026-11-15T14:00:00Z
     for(let i=0;i<visibleGroups.length;i++) visibleGroups[i] = strip(visibleGroups[i]);
@@ -5326,7 +5330,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
     addSub("Accounts", "Billing", { key:"order_flow_acc", label:"⟶ Order flow" });
     addSub("Accounts", "Billing", { key:"os_gateways_acc", label:"🚪 Gateways" });   // 2026-11-21T09:00:00Z
     addSub("Purchase", "Masters", { key:"cast_weights", label:"🧱 Casting weights" }); addSub("BOM", "BOM", { key:"cast_weights_b", label:"🧱 Casting weights" });   // 2026-12-06T08:00:00Z
-    if(user.role==="super_admin"){ const tg = ["Admin","Setup","Order Status"].find(l=>visibleGroups.some(g=>g.label===l)); if(tg) addSub(tg, "Codes", { key:"code_endorse", label:"🔑 Code endorsements" }); }   // 2026-12-06T14:00:00Z
+    if(user.role==="super_admin"){ const tg = ["Permissions","Admin","Setup","Order Status"].find(l=>visibleGroups.some(g=>g.label===l)); if(tg) addSub(tg, "Codes", { key:"code_endorse", label:"🔑 Code endorsements" }); }   // 2026-12-06T14:00:00Z
     if(holds("purchase_manager")){ addSub("Purchase", "Procurement", { key:"order_flow_pur", label:"⟶ Order flow" }); addSub("Purchase", "Procurement", { key:"os_gateways_pur", label:"🚪 Gateways" }); }
     if(holds("production_manager")){ addSub("Production", "Progress", { key:"order_flow_pm", label:"⟶ Order flow" }); addSub("Production", "Progress", { key:"os_gateways_pm", label:"🚪 Gateways" }); } }
   { const rg = rptRegroup(visibleGroups); visibleGroups.length = 0; rg.forEach(g=>visibleGroups.push(g)); }   // 2026-11-25T04:00:00Z: 📊 Reports, the last menu in every tab
@@ -5346,11 +5350,11 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
     if(vlAccess) found.set("dash_creditors",{ key:"dash_creditors", label:"📒 Creditors — vendor ledgers" });   // 2026-12-16T14:00:00Z: the same screen as Purchase › Vendors
     const subs = [["Overview",["dash_overview"]], ...DASH_SUBS].map(([l,ks])=>({ label:l, tabs:ks.filter(k=>found.has(k)).map(k=>found.get(k)) })).filter(x=>x.tabs.length);
     if(subs.length) visibleGroups.splice(Math.min(1, visibleGroups.length), 0, { label:"📊 Dashboards", subgroups:subs }); }
-  { const tm = {}; visibleGroups1.forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); [...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); OM_KEYS.forEach(k=>{ if(!tm[k]) tm[k] = "Reports"; }); MFG_KEYS.forEach(k=>{ tm[k] = "Production"; }); if(!tm.orders_money) tm.orders_money = "Reports"; if(!tm.chase_ship) tm.chase_ship = "Order Status"; if(!tm.chase_all) tm.chase_all = "Order Status"; if(!tm.chase_pay) tm.chase_pay = "Accounts"; if(!tm.chase_qc) tm.chase_qc = "QC"; tm.work_orders = "Work Orders"; ["dash_overview","att_insights","activity_today","dashboards","crm_dashboards","customer_insights","om_pend","om_desp","om_coll","om_ahead","om_dash","orders_money","os_insights","mfg_dash","pur_insights","acc_dash","activity_report","reports_activity"].forEach(k=>{ tm[k] = "📊 Dashboards"; }); window.__tabMenu = tm; const tl = { home:"Home", mail:"✉ Mail", grid_mail:"✉ Mail", dash_overview:"Dashboards › Overview", att_insights:"📈 Attendance insights", activity_today:"Today — what happened", authorization_codes:"Authorization Codes", deletion_codes:"Deletion Codes", rights_grid:"Rights Grid", despatch_dc:"Delivery Challans (DC)", despatch_opt1:"DC › Option 1 — DC → QC → bill", despatch_bill_first:"DC › Option 2 — bill first, QC later", orders_money:"Pending Orders – By value", chase_ship:"📨 Chase letters — ship-to", chase_pay:"📨 Chase letters — payment", chase_qc:"📨 RFI reminders", chase_all:"📨 Chase letters pending — all", om_pend:"Pending orders (by stage)", om_desp:"Despatches", om_coll:"Collections", om_ahead:"Look ahead", om_dash:"Dashboard – orders & money", qt_pf_check:"P&F text check", qt_pf_check_c:"P&F text check" }; [...visibleGroups1, ...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tl[t.key]) tl[t.key] = t.label; })); window.__tabLabel = tl; }
+  { const tm = {}; visibleGroups1.forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); [...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); OM_KEYS.forEach(k=>{ if(!tm[k]) tm[k] = "Reports"; }); MFG_KEYS.forEach(k=>{ tm[k] = "Production"; }); if(!tm.orders_money) tm.orders_money = "Reports"; if(!tm.chase_ship) tm.chase_ship = "Order Status"; if(!tm.chase_all) tm.chase_all = "Order Status"; if(!tm.chase_pay) tm.chase_pay = "Accounts"; if(!tm.chase_qc) tm.chase_qc = "QC"; tm.work_orders = "Work Orders"; ["dash_overview","att_insights","activity_today","dashboards","crm_dashboards","customer_insights","om_pend","om_desp","om_coll","om_ahead","om_dash","orders_money","os_insights","mfg_dash","pur_insights","acc_dash","activity_report","reports_activity"].forEach(k=>{ tm[k] = "📊 Dashboards"; }); window.__tabMenu = tm; const tl = { home:"Home", mail:"✉ Mail", grid_mail:"✉ Mail settings", vaults:"🗄 Vaults", incidents:"🚨 Incidents", dash_overview:"Dashboards › Overview", att_insights:"📈 Attendance insights", activity_today:"Today — what happened", authorization_codes:"Authorization Codes", deletion_codes:"Deletion Codes", rights_grid:"Rights Grid", despatch_dc:"Delivery Challans (DC)", despatch_opt1:"DC › Option 1 — DC → QC → bill", despatch_bill_first:"DC › Option 2 — bill first, QC later", orders_money:"Pending Orders – By value", chase_ship:"📨 Chase letters — ship-to", chase_pay:"📨 Chase letters — payment", chase_qc:"📨 RFI reminders", chase_all:"📨 Chase letters pending — all", om_pend:"Pending orders (by stage)", om_desp:"Despatches", om_coll:"Collections", om_ahead:"Look ahead", om_dash:"Dashboard – orders & money", qt_pf_check:"P&F text check", qt_pf_check_c:"P&F text check" }; [...visibleGroups1, ...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tl[t.key]) tl[t.key] = t.label; })); window.__tabLabel = tl; }
 
   // 2026-12-16T07:00:00Z: slim menu — one row. Groups with several direct links drop down; single links other than
   // Work Orders / Planning / Attendance go under one "Tools ▾"; long labels keep only their first part.
-  if(compact){ const KEEP = /^(Work Orders|Planning|Attendance)$/; const tools = [];
+  if(compact){ const KEEP = /^(Work Orders|Planning|Attendance|Drive|Email|Permissions|Maintenance|Logs)$/;   /* 2026-12-21T04:00:00Z: never folded into Tools */ const tools = [];
     for(let i=visibleGroups.length-1;i>=0;i--){ const g = visibleGroups[i]; if(!g.tabs) continue;
       if(g.tabs.length>1){ visibleGroups[i] = { ...g, tabs:undefined, subgroups:[{ label:g.label, tabs:g.tabs }] }; continue; }
       if(KEEP.test(String(g.label||""))){ visibleGroups[i] = { ...g, tabs:g.tabs.map(t=>({ ...t, label:String(t.label).split(" — ")[0] })) }; continue; }
@@ -29668,6 +29672,7 @@ async function logAudit(action, tableName, recordId, recordSummary, performedBy,
       record_summary:recordSummary, performed_by:performedBy,
       old_data:oldData||null, new_data:newData||null
     });
+    if(action==="DELETE" && !IS_LEVAFLOW_SITE){ try{ vaultDeleteBell(tableName, recordSummary, performedBy); }catch(e){} }   // 2026-12-21T04:00:00Z: ★ master / money deletion → bell to the Super Admins
   } catch(e) { console.error("Audit log failed:", e); }
 }
 
@@ -41478,6 +41483,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"21 Dec 2026", summary:"Built on 2026-12-21T04:00:00Z, on top of 2026-12-21T02:00:00Z. No SQL, no server change. MENUS: Grid setup is gone. New menus — 📁 Drive (everyone; ⚙ Drive setup for Super Admins), ✉ Email (Mail settings, Mailboxes — Super Admins), 🔐 Permissions (Rights Grid, Access, Permissions, Deletion and Authorization Codes, Code endorsements), 🛠 Maintenance (Super Admins only: Health with 🚨 Incidents, Background jobs, Structure check, Siren escalations; Integrity; Logs; Data with 🗄 Vaults; Settings › Timings). Admin keeps Users and Company configuration. Admins who are not Super Admins get a read-only Logs menu (Login History, Audit Log). These menus are never folded into Tools. INCIDENTS are for Super Admins only — the 🚨 ribbon button and pop-ups no longer go to the Incident watch or App support posts. DRIVE SPLIT: Drive setup has Browse from (where the Drive window opens; empty = the top of the Drive) separate from the Customer documents folder. VAULT: App_History_Audit_Vault at the top of the Drive (History / Audit / Abnormal Downloads › year › 12-Dec › date), hidden from everyone but the Super Admins; a night job copies yesterday and checks the copy; the app keeps 30 days; a day leaves the database only after its copy is checked; deletions.csv with ★ masters and money first; Maintenance › 🗄 Vaults with Look up (Excel / PDF). The old 7-day audit trim is stopped. A ★ master or money deletion sends a bell to the Super Admins the same day." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T02:00:00Z, on top of 2026-12-21T01:00:00Z. No SQL. TRAINING: Enquiry to quote guide FMQ-TRN-E2Q-001 Rev 01 — new step 8 Finish the quote (datasheet fill, one-format descriptions, Header chip, copy terms, BOM exemptions, Ask the Purchase Manager on casting rates, PDF only at Ready); step 6 updated for Customer's grade not in this list / + Add a rate; four more live-tour beats; quiz now seventeen questions." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T01:00:00Z, on top of 2026-12-20T23:00:00Z. No SQL. QUOTE PROMPTS (from finishing FXSA260058): the app now says what is missing and what to do. (1) ONE FORMAT for Sl No descriptions: readiness flags a quote whose descriptions are in different styles (Descriptions chip amber); BOM tab › ⟳ One format for all Sl Nos rewrites every Sl No from its BOM grades and datasheet (size, class, ends, cover, parts, certificate) — old and new shown, nothing saved until Apply; Edit description has Fill in the standard format. (2) MOC picker: 'Customer's grade not in this list?' explains why (only grades with a rate are listed), never pick a lower grade, + Add a rate opens Purchase › Material rates › New rate filled. (3) A rate, spec, grade, shape or UOM added in the masters reaches the estimator at once — no Refresh master data needed. (4) Save to estimate, when greyed, says why (lines first to the cart with Save estimate). (5) A new datasheet opens straight into the step-by-step fill; at Save & close it says if a Material Data line needs one grade picked. (6) Preview: the Incomplete BOM line with Exemptions / Fix now sits under the red chip; the BOM-exception code says where it is entered. (7) Readiness: new Header chip — Address and Signatory must be filled. (8) Commercial terms: Copy from the last offer in this region (same register prefix) — fills the form only. (9) Casting rates: a series rate more than 25% under the grade's general Casting rate is flagged on the BOM line; Ask the Purchase Manager makes one card per series + grade on the Purchase Manager's board." },
   { date:"20 Dec 2026", summary:"Built on 2026-12-20T23:00:00Z, on top of 2026-12-20T21:00:00Z. No SQL. PK BUILD (from the live test on Yanama YPR-057041): Auto-build now makes the Quote Register line itself (next number of the customer's tab, same checks as + New Register Line; reuses a line already registered for the same Enquiry No); a new draft customer gets city, country and zone from the Destination (\"City, Country\"), and an existing customer's blank city / country are filled; the Enquiry folder link (Drive) is on the screen for mail intakes too and is required before Auto-build; the enquiry form opens with the Quote# filled; models with a master BOM rank first and the list says \"no master BOM\". TRAINING: Enquiry to quote guide (FMQ-TRN-E2Q-001), a voiced live tour on the real screen and a quiz (Training › Enquiry to quote) — Flometriq only." },
@@ -56487,7 +56493,7 @@ function QpdfViewer({ list, start, kind0, saved, onClose, onOpenQuote, user, onS
 // (phone, WhatsApp, email) and the customer's other contacts.
 
 // 2026-11-13T06:00: Admin › Logs › Save Failures — every save that failed: who, where, what, why; and whether it went through later
-// 2026-12-01T03:00:00Z: Admin › Logs › Integrity Log — what the midnight check (and the database rules) fixed or flagged,
+// 2026-12-01T03:00:00Z: Maintenance › Integrity › Integrity Log — what the midnight check (and the database rules) fixed or flagged,
 // with "Put back" for any fix, and "Run the check now". Needs structure_integrity_v1_2026-12-01.sql (both companies).
 const IG_SQL = "structure_integrity_v1_2026-12-01.sql";
 function IntegrityLogScreen({ user }){
@@ -70570,7 +70576,9 @@ function App() {
     tab==="access"?h(AccessScreen,{user}):
     tab==="rights_grid"?h(RightsGridScreen,{user}):
     tab==="grid_setup"?h(GridSetupScreen,{user}):
-    tab==="grid_drive"?h(GridDriveScreen,{user}):   // 2026-12-10T08:00:00Z
+    tab==="grid_drive"?h(GridDriveScreen,{user}):
+    tab==="incidents"?(user && user.role==="super_admin" ? h("div",{ style:{ padding:"12px 16px" } }, h("h2",{ style:{ margin:"0 0 10px", fontSize:18 } },"🚨 App health incidents"), h(IncidentPanel,{ user })) : h("div",{ style:{ padding:20 } },"Incidents are for the Super Admins only.")):   // 2026-12-21T04:00:00Z
+    tab==="vaults"?h(VaultScreen,{user}):   // 2026-12-21T04:00:00Z   // 2026-12-10T08:00:00Z
     tab==="drive"?h(DriveScreen,{user}):   // 2026-12-10T06:00:00Z
     tab==="dashboards"?h(DashboardsScreen,{user:uTab}):
     tab==="proc_gantt"?h(ProcGanttScreen,{user:uTab, onGoToTab:setTab, initial:pgNav, onOpenCard:(id,cn)=>{ setNavBack({label:"\u2190 Back to the Gantt", go:()=>{ setPgNav({contract:cn}); setTab("proc_gantt"); }}); setMyDayTaskId(id); setTab("task_board"); }}):
@@ -71231,7 +71239,7 @@ async function stepLoadMine(user, force){
   try{ window.__maUser = name || user.employee_name || user.username || ""; window.__maUserObj = user; maColsOk(); masStart(user, name); }catch(e){}   // 2026-12-06T16:00:00Z: master additions · stage-fill bells
   try{ apsStart(user, name); }catch(e){}   // 2026-12-06T12:00:00Z: ⏳ advance PO siren — live now, not parked
   try{ plsStart(user, name); }catch(e){}   // 2026-12-09T05:00:00Z: 🚨 planning siren — month close (Production Manager) and BOM day (Technical Head); not parked
-  try{ sirStart(user, name); }catch(e){}   // 2026-11-26T12:00:00Z: 🔔 sirens — stage moves and overdue cards   // 2026-11-26T10:00:00Z: ALL background sweeps — once per interval for the whole company (Admin › 🔄 Refresh data)   // 2026-11-18T13:00:00Z: Production Release Packs — history, re-reads, daily digest, kick-off reminders   // 2026-11-01T06:00:00Z: the order stages (tasks, escalations, PO chase), at most every 30 min
+  try{ sirStart(user, name); }catch(e){}   // 2026-11-26T12:00:00Z: 🔔 sirens — stage moves and overdue cards   // 2026-11-26T10:00:00Z: ALL background sweeps — once per interval for the whole company (Maintenance › 🔄 Background jobs)   // 2026-11-18T13:00:00Z: Production Release Packs — history, re-reads, daily digest, kick-off reminders   // 2026-11-01T06:00:00Z: the order stages (tasks, escalations, PO chase), at most every 30 min
   try{ setTimeout(()=>{ shapeHideLoad(); }, 50000); window.__sessRole = user && user.role; setTimeout(()=>{ brLoad().catch(()=>{}); }, 2500); }catch(e){}   // 2026-11-26T10:00:00Z: bell clean-up, payment chase, QC sweeps, PO incoming, stage audit → shared sweeps
   try{ delEffCheck(); }catch(e){}   // 2026-11-26T10:00:00Z: crq → shared sweep
   STALE_ME = { user:user.username, name, rows, at:Date.now() };
@@ -79587,7 +79595,8 @@ const SWEEPS = [
   { k:"hrpay",    l:"HR — discrepancy cards, salary hold, strikes, silent machines", m:240, run:(by)=>hrpSweep(by) },
   { k:"admin",    l:"Admin — renewal sirens, compliance due"+(IS_LEVAFLOW_SITE?"":", weekly Meppur visit"), m:240, run:(by)=>admSweep(by) },   // 2026-12-10T17:00:00Z   // 2026-11-29T08:00:00Z
   { k:"delclk",   l:"Committed delivery clock (GAD/ITP Code 2 and first advance)", m:60, run:(by)=>delClockSync(null, by) },   // 2026-12-08T07:00:00Z
-  { k:"house",    l:"Housekeeping — audit log kept to 7 days (tool markers, backups, address history, quote makers, 30-day deletions kept)", m:1440, run:()=>houseSweep() },   // 2026-12-09T11:00:00Z
+  { k:"house",    l:"Housekeeping — replaced by the vault job (nothing is deleted here any more)", m:1440, run:()=>houseSweep() },   // 2026-12-09T11:00:00Z · 2026-12-21T04:00:00Z
+  { k:"vault",    l:"🗄 Vault — yesterday's history and audit copied to the Drive and checked; days over 30 leave the database", m:1440, run:async(by)=>{ if(IS_LEVAFLOW_SITE) return; const e = await vaultRun(by); if(e) throw new Error(e); } },   // 2026-12-21T04:00:00Z
   { k:"plan",     l:"Planning — schedule cards (Production BOM day, allot purchase owner, place PO)", m:240, heavy:true, run:(by)=>planSync(null, by) },   // 2026-12-09T05:00:00Z: every 4 hours
   { k:"stgdue",   l:"Stage cards with no due date", m:240, run:()=>{ STG_DUE_FIXED = false; return stgDueFix(); } } ];
 // 2026-12-10T06:00:00Z EMAIL BUILD: no daytime sweeps. Night sweeps run once a day — by the first sign-in after midnight (until the server job);
@@ -79671,7 +79680,7 @@ async function sweepMarkers(){
     M[m[1]] = { at:r.updated_at || e.at || null, by:e.by||"", err:e.err||"", how:e.how||"" }; });
   return M; }
 // 2026-12-16T17:00:00Z (option b): after the 17-day stop, only the jobs that close / tidy things run by themselves at first.
-// The jobs that send cards, letters and bells are HELD until a Super Admin releases each one in Admin › 🔄 Refresh data.
+// The jobs that send cards, letters and bells are HELD until a Super Admin releases each one in Maintenance › 🔄 Background jobs.
 const SWEEP_TIDY = ["osp","stgdue","stepheal","bell"];
 const SWEEP_HOLD_KEY = "sweep_hold";
 let SWEEP_HOLD = null;   // { keys:[...], by, at }
@@ -79696,7 +79705,7 @@ async function sweepHoldSet(k, hold, by){
 function sweepStaleCheck(M){
   try{ const old = SWEEPS.filter(s=>sweepWhen(s)==="night" && !sweepHeld(s.k)).filter(s=>{ const m = M[s.k]; return m && m.at && Date.now()-new Date(m.at).getTime() > 2*864e5; });
     if(old.length) hwRaise("sweepstale", "Night jobs not run for 2 days", old.length+" night job"+(old.length>1?"s have":" has")+" not run for more than 2 days: "+old.map(s=>s.l+" (last "+fmtDMYTime(M[s.k].at)+")").join("; ")+".",
-      "Admin › 🔄 Refresh data › Run the job. If it fails or stops again, send the incident report to the developer.", { jobs:old.map(s=>s.k) }); }catch(e){} }
+      "Maintenance › 🔄 Background jobs › Run the job. If it fails or stops again, send the incident report to the developer.", { jobs:old.map(s=>s.k) }); }catch(e){} }
 async function sweepClaim(k, old, by, force){
   const cn = sweepCn(k), at = new Date(nowS()).toISOString(), esc = { by, at };
   if(old && !force){ const { data, error } = await sb.from("order_stage_tbl").update({ updated_at:at, esc }).eq("contract_number",cn).eq("updated_at",old).select("contract_number"); return !error && !!(data && data.length); }
@@ -79733,7 +79742,7 @@ async function sweepRunOne(s, by, user, force){
   try{ await s.run(by, user); return ""; }
   catch(e){ const err = String((e && e.message) || e).slice(0,200);
     try{ await sb.from("order_stage_tbl").update({ esc:{ by, at:new Date().toISOString(), err } }).eq("contract_number",sweepCn(s.k)); }catch(x){}
-    hwRaise("sweep", "Sweep failed — "+s.l, "The "+s.l+" sweep stopped with an error: "+err, "Admin › 🔄 Refresh data › run it again. If it fails again, send the incident report to the developer.", { sweep:s.k, err });
+    hwRaise("sweep", "Sweep failed — "+s.l, "The "+s.l+" sweep stopped with an error: "+err, "Maintenance › 🔄 Background jobs › run it again. If it fails again, send the incident report to the developer.", { sweep:s.k, err });
     return err; } }
 let SWEEP_TICK_AT = 0, SWEEP_RUNNING = false;
 async function sweepTick(user){
@@ -79741,7 +79750,7 @@ async function sweepTick(user){
   const by = (user && user.username) || "App";
   try{ if(hwDbBad()) return; await clkCheck();   // 2026-11-27T10:00:00Z: times are server time now, so every computer may run sweeps
     let M; try{ M = await sweepMarkers(); }catch(e){   // 2026-12-16T17:00:00Z: never give up silently again
-      hwRaise("sweepread", "Night jobs could not start", "The app could not read when the night jobs last ran: "+String((e && e.message) || e).slice(0,200)+". No night job ran at this sign-in.", "Admin › 🔄 Refresh data. If it shows the same error, send the incident report to the developer.", {}); return; }
+      hwRaise("sweepread", "Night jobs could not start", "The app could not read when the night jobs last ran: "+String((e && e.message) || e).slice(0,200)+". No night job ran at this sign-in.", "Maintenance › 🔄 Background jobs. If it shows the same error, send the incident report to the developer.", {}); return; }
     await sweepHoldLoad(M);
     for(const s of SWEEPS){ const last = M[s.k]; const lastAt = last ? new Date(last.at).getTime() : 0;
       if(!sweepIsDue(s, lastAt, false)) continue;
@@ -79771,7 +79780,7 @@ function hwOff(){ try{ return localStorage.getItem("hw_off")==="1"; }catch(e){ r
 // 2026-11-28T04:00:00Z: the incident pop-up goes only to the holders of the Incident watch post (Bala Boopathy, Suresh Subramanaiam).
 // Until that post has holders (structure_incident_watch_post_2026-11-28.sql not run), it goes to the Super Admins and App support as before.
 function hwWatchers(){ try{ return postHolders("incident_watch")||[]; }catch(e){ return []; } }
-function hwIsWatch(){ const u = hwMe(); if(!u) return false; const w = hwWatchers(); if(!w.length) return hwIsSA();
+function hwIsWatch(){ const u = hwMe(); if(!u || u.role!=="super_admin") return false; const w = hwWatchers(); if(!w.length) return true;   // 2026-12-21T04:00:00Z: Super Admins only
   const n = u.employee_name || u.username; return !!(n && (nameIn(w, n) || nameIn(w, u.username))); }
 function hwSeenByWatch(x){ if(!x || !x.seen_at) return false; const w = hwWatchers(); return w.length ? nameIn(w, x.seen_by||"") : true; }
 function hwRecent(win, fn){ const t = Date.now()-win; let n = 0; for(let i=HW.log.length-1;i>=0;i--){ const x = HW.log[i]; if(x.at<t) break; if(!fn || fn(x)) n++; } return n; }
@@ -79809,13 +79818,8 @@ async function hwFlush(){
     if(inc._shownLocal && inc._seen){ await SV_RAW_FROM("app_incident_tbl").update({ seen_by:inc._seen, seen_at:new Date().toISOString() }).eq("id",data.id); }
   }catch(e){} }
 // 2026-12-09T11:00:00Z: housekeeping — the audit log keeps 7 days, except what the app itself needs (same rules as audit_log_keep_7days_2026-12-09.sql)
-async function houseSweep(){
-  const cut = new Date(Date.now()-7*864e5).toISOString(), cut30 = new Date(Date.now()-30*864e5).toISOString(); const keepT = "(grade_merge,casting_tool,__backup__,sale_order_tbl,estimates)";
-  await sb.from("audit_log").delete().lt("performed_at",cut).not("table_name","in",keepT).neq("action","DELETE");
-  await sb.from("audit_log").delete().lt("performed_at",cut).eq("table_name","sale_order_tbl").not("record_summary","ilike","Address%").neq("action","DELETE");
-  await sb.from("audit_log").delete().lt("performed_at",cut).eq("table_name","estimates").not("action","in","(CREATE,EXPORT,DELETE)");
-  await sb.from("audit_log").delete().lt("performed_at",cut30).eq("action","DELETE").not("table_name","in","(grade_merge,casting_tool,__backup__)");
-  return "audit log trimmed to 7 days"; }
+async function houseSweep(){   // 2026-12-21T04:00:00Z VAULT BUILD: the 7-day trim is gone — records leave the database only through the vault job (30 days, copy checked)
+  return "nothing to do — the vault job keeps 30 days"; }
 function SV_RAW_FROM(t){ try{ if(typeof SV_RAW!=="undefined" && SV_RAW) return SV_RAW.from(t); }catch(e){} return sb.from(t); }
 let HW_POLL_AT = 0;
 async function hwPoll(){
@@ -79901,7 +79905,7 @@ async function hwPdf(inc){
   doc.setFontSize(8); doc.text("This browser, last 10 minutes: "+n10+" requests, "+f10+" failed.", 10, y+3);
   doc.autoTable({ startY:y+7, head:[["Seen by (super admin)","Recovered at","Remarks"]], body:[["","",""]], theme:"grid", styles:{ fontSize:8, minCellHeight:9 }, margin:{ left:10, right:10 } });
   pdfShow(doc, ("Incident_"+String(inc.kind)+"_"+String(inc.raised_at).slice(0,16)).replace(/[^A-Za-z0-9_-]+/g,"_")+".pdf"); }
-// ---- Admin › 🔄 Refresh data (admins and super admins)
+// ---- Maintenance › 🔄 Background jobs (admins and super admins)
 function sweepCanUse(user){ if(!user) return false; if(user.role==="admin" || user.role==="super_admin") return true;   // 2026-11-27T10:30:00Z: + App support post
   try{ const n = user.employee_name || user.username; return !!(n && postHas("app_support", n)); }catch(e){ return false; } }
 function SweepPanel({ user }){
@@ -79963,7 +79967,7 @@ async function incRecent(){ const since = new Date(Date.now()-7*864e5).toISOStri
   const { data, error } = await SV_RAW_FROM("app_incident_tbl").select("id,seen_by,seen_at,raised_at").gte("raised_at",since).order("id",{ ascending:false }).limit(60);
   if(error) throw error; return data||[]; }
 function IncidentTopBtn({ user }){
-  const can = !!user && (user.role==="super_admin" || hwIsSA() || hwIsWatch());
+  const can = !!user && user.role==="super_admin";   // 2026-12-21T04:00:00Z: Incidents are a Super Admin thing only, never others
   const [n,setN] = useState(0); const [open,setOpen] = useState(false);
   useEffect(()=>{ if(!can) return; let off = false, t = null;
     const chk = async()=>{ if(hwDbBad() || HW_NO_TABLE) return; try{ const r = await incRecent(); if(!off) setN(r.filter(x=>!hwSeenByWatch(x)).length); }catch(e){} };
@@ -80172,6 +80176,237 @@ async function idpToDrive(day, by){
 async function idpNightly(by){
   const day = idpAddDays(idpToday(), -1); const saved = await idpSaved(); if(saved[day] && saved[day].id) return;
   const r = await idpToDrive(day, by); if(!r.ok) await idpMark(day, { error:r.why||"not saved", at:new Date().toISOString() }, by);
+}
+// ===================== 2026-12-21T04:00:00Z VAULT BUILD: App_History_Audit_Vault =====================
+// History and audit records leave the database for a root folder of the Drive, Super Admins only:
+//   App_History_Audit_Vault › History | Audit | Abnormal Downloads › 2026 › 12-Dec › 2026-12-20 › *.csv + _check.txt
+// Every night (the first sign-in after midnight) yesterday is copied, the copy is read back and checked (names, sizes, rows,
+// fingerprint). The app keeps 30 days; a day leaves the database only when it is older than 30 days AND its copy is checked.
+// The app's own switch rows (grade merge done, casting tool done, last backup) never go to the vault and never leave the app;
+// address history, quote makers / exports and "MTC chase letter sent" lines are copied but also stay in the app.
+const VAULT_KEEP_DAYS = 30, VAULT_BACKLOG_PER_NIGHT = 6, VAULT_TRIM_PER_NIGHT = 10;
+const VAULT_MARKERS = ["grade_merge","casting_tool","__backup__"];
+const VAULT_MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+function vaultDir(kind, day){ const m = +day.slice(5,7); return VAULT_ROOT+"/"+kind+"/"+day.slice(0,4)+"/"+String(m).padStart(2,"0")+"-"+VAULT_MON[m-1]+"/"+day; }
+// what each file holds: table, time column, vault folder
+const VAULT_SETS = [
+  { k:"task_history",  vault:"History", t:"task_history_tbl",  at:"at",             l:"Task card history" },
+  { k:"audit_log",     vault:"Audit",   t:"audit_log",         at:"performed_at",   l:"Audit log" },
+  { k:"login_history", vault:"Audit",   t:"login_history",     at:"logged_in_at",   l:"Login history" },
+  { k:"integrity_log", vault:"Audit",   t:"integrity_log_tbl", at:"run_at",         l:"Integrity log" },
+  { k:"incidents",     vault:"Audit",   t:"app_incident_tbl",  at:"raised_at",      l:"Incidents" },
+  { k:"save_failures", vault:"Audit",   t:"save_fail_tbl",     at:"at",             l:"Save failures" } ];
+// ★ deletions worth a same-day bell to the Super Admins: masters and money
+const VAULT_MASTER_RE = /^(model_tbl|item_tbl|category_tbl|family_tbl|size_tbl|component_item_tbl|subassembly_tbl|materials_shape|material_spec|grade_tbl|uom_tbl|material_rates|employee_tbl|datasheet_master_fields|route_template_tbl|doc_format_tbl|description_master.*|post_tbl|cv_.*|customer.*|vendor.*|company.*)$|master/i;
+const VAULT_MONEY_RE = /(^acc_|voucher|invoice|receipt|payment|proforma|^pi_|_pi_|ledger|payroll|salary|expense|^po_register(_tbl)?$)/i;
+const vaultStar = (t)=> VAULT_MASTER_RE.test(String(t||"")) ? "Master" : VAULT_MONEY_RE.test(String(t||"")) ? "Money" : "";
+let VAULT_BELL_AT = {};
+function vaultDeleteBell(tableName, summary, by){   // called by logAudit for every DELETE
+  try{ const star = vaultStar(tableName); if(!star) return; const k = tableName+"|"+(by||""); const now = Date.now();
+    if(VAULT_BELL_AT[k] && now-VAULT_BELL_AT[k] < 10*60e3) return; VAULT_BELL_AT[k] = now;   // one bell per table and person in 10 minutes
+    notifySuperAdmins("🗑 "+star+" deletion — "+(by||"someone")+" deleted from "+tableName+": "+String(summary||"").slice(0,160)+" (all deletions: Maintenance › 🗄 Vaults › Look up)", null, "deletion");
+  }catch(e){} }
+// ---- CSV ----
+function vaultCell(v){ if(v===null || v===undefined) return ""; if(typeof v==="object") v = JSON.stringify(v); v = String(v); return /[",\n\r]/.test(v) ? '"'+v.replace(/"/g,'""')+'"' : v; }
+function vaultCsv(rows){ if(!rows.length) return ""; const cols = []; rows.forEach(r=>Object.keys(r).forEach(k=>{ if(!cols.includes(k)) cols.push(k); }));
+  return "\ufeff"+cols.join(",")+"\r\n"+rows.map(r=>cols.map(c=>vaultCell(r[c])).join(",")).join("\r\n")+"\r\n"; }
+function vaultCsvParse(txt){ txt = String(txt||"").replace(/^\ufeff/,""); const out = []; let row = [], cell = "", q = false;
+  for(let i=0;i<txt.length;i++){ const c = txt[i];
+    if(q){ if(c==='"'){ if(txt[i+1]==='"'){ cell += '"'; i++; } else q = false; } else cell += c; continue; }
+    if(c==='"') q = true; else if(c===","){ row.push(cell); cell = ""; } else if(c==="\n"){ row.push(cell.replace(/\r$/,"")); out.push(row); row = []; cell = ""; } else cell += c; }
+  if(cell!=="" || row.length){ row.push(cell); out.push(row); }
+  const head = out.shift() || []; return out.filter(r=>r.length>1 || r[0]).map(r=>{ const o = {}; head.forEach((h0,i)=>{ o[h0] = r[i]===undefined ? "" : r[i]; }); return o; }); }
+async function vaultSha(txt){ try{ const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(txt)); return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,"0")).join(""); }catch(e){ return ""; } }
+// ---- reading one day from the database ----
+async function vaultReadSet(set, day){ const [a,b] = idpRange(day);
+  return fetchPagedStrict(()=>{ let q = sb.from(set.t).select("*").gte(set.at,a).lt(set.at,b); if(set.k==="audit_log") q = q.not("table_name","in","("+VAULT_MARKERS.join(",")+")"); return q; }); }
+// deletions: masters and money one by one (★, at the top); BOM / quote line rebuilds folded to one line per Sl No per save
+function vaultDeletions(audit){
+  const del = (audit||[]).filter(r=>r.action==="DELETE"); const star = [], fold = {}, rest = [];
+  del.forEach(r=>{ const s = vaultStar(r.table_name); const o = r.old_data || {};
+    const base = { at:r.performed_at, by:r.performed_by||"", table:r.table_name||"", record:r.record_id||"", what:r.record_summary||"" };
+    if(s){ star.push({ star:"★ "+s, ...base, old_data:r.old_data||null }); return; }
+    if(/^(estimate_lines|bom|bom_lines|production_bom.*|purchase_bom.*)$/i.test(r.table_name||"")){
+      const sl = o.sl_no || o.slno || o.sl || ""; const doc = o.quote_ref || o.estimate_id || o.contract_number || o.model || "";
+      const k = r.table_name+"|"+doc+"|"+sl+"|"+(r.performed_by||"")+"|"+String(r.performed_at||"").slice(0,16);
+      if(!fold[k]) fold[k] = { star:"", at:r.performed_at, by:r.performed_by||"", table:r.table_name, record:doc+(sl?" · Sl "+sl:""), what:"", n:0 };
+      fold[k].n++; fold[k].what = fold[k].n+" line"+(fold[k].n>1?"s":"")+" removed in one save (rebuild)"; return; }
+    rest.push({ star:"", ...base, old_data:r.old_data||null }); });
+  return [...star, ...Object.values(fold).map(({n,...x})=>x), ...rest]; }
+// abnormal downloads: 15 or more exports by one person in the day, or any export at odd hours (before 8 am, after 8 pm, Sunday)
+function vaultAbnormal(audit){
+  const ex = (audit||[]).filter(r=>r.action==="EXPORT"); const by = {}; ex.forEach(r=>{ const k = r.performed_by||"?"; (by[k] = by[k]||[]).push(r); });
+  const out = [];
+  Object.entries(by).forEach(([who, list])=>{ list.forEach(r=>{ const d = new Date(new Date(r.performed_at).getTime()+330*60e3); const hr = d.getUTCHours(), sun = d.getUTCDay()===0;
+      const why = [list.length>=15 ? list.length+" exports by this person in the day" : "", (hr<8||hr>=20||sun) ? "odd hours" : ""].filter(Boolean).join(" · ");
+      if(why) out.push({ at:r.performed_at, by:who, why, table:r.table_name||"", record:r.record_id||"", what:r.record_summary||"" }); }); });
+  return out; }
+// ---- state (grid_settings_tbl "vault_state") ----
+async function vaultState(){ try{ const { data } = await sb.from("grid_settings_tbl").select("val").eq("key","vault_state").maybeSingle(); return (data && data.val) || { days:{}, fails:0 }; }catch(e){ return { days:{}, fails:0 }; } }
+async function vaultSaveState(v, by){ const { error } = await sb.from("grid_settings_tbl").upsert({ key:"vault_state", val:v, updated_by:by||"App", updated_at:new Date().toISOString() }, { onConflict:"key" }); if(error) throw error; }
+async function vaultFirstDay(){ let first = idpToday();
+  for(const s of VAULT_SETS){ try{ let q = sb.from(s.t).select(s.at).order(s.at,{ ascending:true }).limit(1); if(s.k==="audit_log") q = q.not("table_name","in","("+VAULT_MARKERS.join(",")+")");
+      const { data } = await q; const v = data && data[0] && data[0][s.at]; if(v){ const d = new Date(new Date(v).getTime()+330*60e3).toISOString().slice(0,10); if(d<first) first = d; } }catch(e){} }
+  return first; }
+// ---- copy one day, read it back, check ----
+async function vaultCopyDay(day, by, rootId){
+  const data = {}; for(const s of VAULT_SETS){ try{ data[s.k] = await vaultReadSet(s, day); }catch(e){ data[s.k] = []; data["_err_"+s.k] = String(e && e.message || e); } }
+  const files = { History:[], Audit:[], "Abnormal Downloads":[] };
+  VAULT_SETS.forEach(s=>{ if((data[s.k]||[]).length) files[s.vault].push({ name:s.k+".csv", rows:data[s.k] }); });
+  const dels = vaultDeletions(data.audit_log); if(dels.length) files.Audit.push({ name:"deletions.csv", rows:dels });
+  const abn = vaultAbnormal(data.audit_log); if(abn.length) files["Abnormal Downloads"].push({ name:"abnormal_downloads.csv", rows:abn });
+  const rec = { day, at:new Date().toISOString(), by, counts:{}, files:{}, ok:false };
+  VAULT_SETS.forEach(s=>{ rec.counts[s.k] = (data[s.k]||[]).length; }); rec.counts.deletions = dels.length; rec.counts.star = dels.filter(x=>x.star).length; rec.counts.abnormal = abn.length;
+  const readErr = VAULT_SETS.map(s=>data["_err_"+s.k] ? s.l+": "+data["_err_"+s.k] : "").filter(Boolean);
+  if(readErr.length){ rec.err = "Could not read — "+readErr.join("; "); return rec; }
+  for(const [vault, list] of Object.entries(files)){
+    if(vault!=="History" && vault!=="Audit" && !list.length) continue;   // Abnormal Downloads: a folder only on days with something
+    const dir = vaultDir(vault, day); const lines = [];
+    const made = [];
+    for(const f of list){ const txt = vaultCsv(f.rows); const sha = await vaultSha(txt); const blob = new Blob([txt], { type:"text/csv" });
+      made.push({ name:f.name, size:blob.size, rows:f.rows.length, sha, blob }); lines.push(f.name+"\t"+f.rows.length+" rows\t"+blob.size+" bytes\tSHA-256 "+sha); }
+    const chk = "Flometriq app — "+vault+" vault — "+day+" (IST)\r\nCopied "+fmtDMYTime(rec.at)+" by "+by+"\r\n\r\n"+(lines.length ? lines.join("\r\n") : "No "+vault.toLowerCase()+" records this day.")+"\r\n";
+    made.push({ name:"_check.txt", size:new Blob([chk]).size, rows:0, sha:await vaultSha(chk), blob:new Blob([chk], { type:"text/plain" }) });
+    // what is already there (a re-run after a half-done night)
+    const have = {}; try{ const ex = await driveCall("list", { path:dir }); if(ex.ok && !ex.missing) (ex.items||[]).forEach(i=>{ have[i.name] = i; }); }catch(e){}
+    for(const m of made){ if(have[m.name] && Number(have[m.name].size)===m.size) continue;
+      if(have[m.name]){ rec.err = vault+" › "+m.name+" is already in the vault with a different size — a Super Admin should look before it is replaced (Maintenance › 🗄 Vaults)."; return rec; }
+      const r = await driveUpload(new File([m.blob], m.name, { type:m.blob.type }), { folderId:rootId, path:dir, name:m.name, note:"Vault "+vault+" "+day });
+      if(!r || !r.ok){ rec.err = vault+" › "+m.name+": "+((r && r.why) || "not saved"); return rec; } }
+    // read it back and check every file is there with the same size
+    const back = await driveCall("list", { path:dir }); if(!back.ok || back.missing){ rec.err = vault+": the day folder could not be read back"; return rec; }
+    const got = {}; (back.items||[]).forEach(i=>{ got[i.name] = i; });
+    const bad = made.filter(m=>!got[m.name] || (got[m.name].size!=null && Number(got[m.name].size)!==m.size));
+    if(bad.length){ rec.err = vault+": "+bad.map(m=>m.name).join(", ")+" not found or not the same size after saving"; return rec; }
+    rec.files[vault] = { folderId:back.folder && back.folder.id, webUrl:(back.folder && back.folder.webUrl)||"", files:made.map(m=>({ name:m.name, rows:m.rows, size:m.size, sha:m.sha, id:got[m.name] && got[m.name].id })) }; }
+  rec.ok = true; return rec; }
+// ---- trim: a day older than 30 days, copied and checked, leaves the database ----
+async function vaultTrimDay(day){ const [a,b] = idpRange(day); const errs = [];
+  const del = async(t, f)=>{ try{ const { error } = await f(sb.from(t).delete()); if(error) errs.push(t+": "+error.message); }catch(e){ errs.push(t+": "+(e.message||e)); } };
+  await del("audit_log", q=>q.gte("performed_at",a).lt("performed_at",b).not("table_name","in","(grade_merge,casting_tool,__backup__,sale_order_tbl,estimates)"));
+  await del("audit_log", q=>q.gte("performed_at",a).lt("performed_at",b).eq("table_name","sale_order_tbl").not("record_summary","ilike","Address%"));   // OA address history stays
+  await del("audit_log", q=>q.gte("performed_at",a).lt("performed_at",b).eq("table_name","estimates").not("action","in","(CREATE,EXPORT)"));   // quote makers and exports stay
+  await del("task_history_tbl", q=>q.gte("at",a).lt("at",b).not("action","ilike","MTC chase letter sent%"));   // the chase letter check reads these
+  await del("login_history", q=>q.gte("logged_in_at",a).lt("logged_in_at",b));
+  await del("integrity_log_tbl", q=>q.gte("run_at",a).lt("run_at",b));
+  await del("app_incident_tbl", q=>q.gte("raised_at",a).lt("raised_at",b));
+  await del("save_fail_tbl", q=>q.gte("at",a).lt("at",b));
+  return errs; }
+// ---- the night job (and the Super Admins' "Copy now") ----
+let VAULT_RUNNING = false;
+async function vaultRun(by, extra){
+  if(IS_LEVAFLOW_SITE) return "This site has no Drive vault yet.";
+  if(VAULT_RUNNING) return "The vault copy is already running in this browser."; VAULT_RUNNING = true;
+  try{ const st = await driveStatus(true); if(!driveOn(st)) throw new Error("the Drive is not available — "+driveOffWhy(st));
+    const top = await driveCall("list", { path:"" }); if(!top.ok) throw new Error(top.why || "the top of the Drive could not be read");
+    const S = await vaultState(); S.days = S.days || {}; if(!S.first) S.first = await vaultFirstDay();
+    const today = idpToday(), yest = idpAddDays(today, -1);
+    const todo = []; if(!(S.days[yest] && S.days[yest].ok)) todo.push(yest);
+    for(let d = S.first; d < yest && todo.length < 1+(extra||VAULT_BACKLOG_PER_NIGHT); d = idpAddDays(d, 1)) if(!(S.days[d] && S.days[d].ok)) todo.push(d);
+    const failed = [];
+    for(const d of todo){ const rec = await vaultCopyDay(d, by, top.folder.id); const old = S.days[d] || {};
+      S.days[d] = { ok:rec.ok, at:rec.at, by, counts:rec.counts, files:rec.files, err:rec.err||"", trimmed:old.trimmed||null };
+      if(!rec.ok) failed.push(d+": "+rec.err); await vaultSaveState(S, by); if(!rec.ok) break; }
+    // trim: copied, checked, older than 30 days
+    const cut = idpAddDays(today, -VAULT_KEEP_DAYS); let trimmed = 0;
+    for(const d of Object.keys(S.days).sort()){ if(trimmed >= VAULT_TRIM_PER_NIGHT) break; const x = S.days[d];
+      if(d >= cut || !x.ok || x.trimmed) continue; const errs = await vaultTrimDay(d);
+      x.trimmed = { at:new Date().toISOString(), by, errs }; trimmed++; await vaultSaveState(S, by); }
+    S.last = { at:new Date().toISOString(), by, copied:todo.length-failed.length, failed:failed.length, trimmed, err:failed.join(" | ") };
+    S.fails = failed.length ? (S.fails||0)+1 : 0; await vaultSaveState(S, by);
+    if(failed.length) throw new Error(failed.join(" | "));
+    return "";
+  }catch(e){ const err = String(e && e.message || e).slice(0,300);
+    try{ const S = await vaultState(); S.fails = (S.fails||0) + (S.last && S.last.err===err ? 0 : 1); S.last = { at:new Date().toISOString(), by, err }; await vaultSaveState(S, by);
+      if(S.fails >= 2){ hwRaise("vault", "Vault copy failed twice", "The nightly copy of history and audit to the Drive vault failed "+S.fails+" times in a row: "+err+". Nothing leaves the database until a day's copy is checked, so no record is lost.", "Maintenance › 🗄 Vaults › Copy now. If it fails again, send the incident report to the developer.", { err });
+        await notifySuperAdmins("🗄 Vault copy failed "+S.fails+" nights in a row — "+err.slice(0,140)+" (Maintenance › 🗄 Vaults)", null, "vault"); } }catch(x){}
+    return err;
+  }finally{ VAULT_RUNNING = false; } }
+// ---- Look up (Super Admins): from the app for the last 30 days, from the vault before that ----
+const VAULT_LOOK = [["deletions","Deletions (★ masters and money first)","Audit"],["audit_log","Audit log","Audit"],["login_history","Login history","Audit"],["task_history","Task card history","History"],["integrity_log","Integrity log","Audit"],["incidents","Incidents","Audit"],["save_failures","Save failures","Audit"],["abnormal_downloads","Abnormal downloads","Abnormal Downloads"]];
+async function vaultLookDay(kind, day, inApp){
+  if(inApp){ if(kind==="deletions" || kind==="abnormal_downloads"){ const a = await vaultReadSet(VAULT_SETS.find(s=>s.k==="audit_log"), day); return kind==="deletions" ? vaultDeletions(a) : vaultAbnormal(a); }
+    return vaultReadSet(VAULT_SETS.find(s=>s.k===kind), day); }
+  const vault = (VAULT_LOOK.find(x=>x[0]===kind)||[])[2] || "Audit";
+  const l = await driveCall("list", { path:vaultDir(vault, day) }); if(!l.ok) throw new Error(l.why); if(l.missing) return [];
+  const it = (l.items||[]).find(i=>i.name===kind+".csv"); if(!it) return [];
+  const o = await driveCall("open", { id:it.id, code:"" }); if(!o.ok) throw new Error(o.why);
+  const r = await fetch(o.downloadUrl); if(!r.ok) throw new Error("the file could not be read ("+r.status+")"); return vaultCsvParse(await r.text()); }
+function VaultScreen({ user }){
+  const sa = user?.role==="super_admin";
+  const [S,setS] = useState(null); const [busy,setBusy] = useState(""); const [msg,setMsg] = useState(null); const [open,setOpen] = useState(false);
+  const [lk,setLk] = useState({ kind:"deletions", from:idpAddDays(idpToday(),-1), to:idpToday() }); const [rows,setRows] = useState(null); const [lmsg,setLmsg] = useState(""); const [lkDone,setLkDone] = useState(false);
+  const load = async()=>setS(await vaultState());
+  useEffect(()=>{ if(sa && !IS_LEVAFLOW_SITE) load(); },[]);
+  if(!sa) return h("div",{ style:{ padding:20 } },"The vaults are for the Super Admins only ("+saNamesTxt()+").");
+  if(IS_LEVAFLOW_SITE) return h("div",{ style:{ padding:20 } },"Not set up for this site yet.");
+  if(!S) return h("div",{ style:{ padding:20, color:colors.muted } },"Reading the vault…");
+  const today = idpToday(), cut = idpAddDays(today, -VAULT_KEEP_DAYS), yest = idpAddDays(today,-1);
+  const days = Object.keys(S.days||{}).sort().reverse();
+  let backlog = 0; if(S.first){ for(let d = S.first; d < yest; d = idpAddDays(d,1)) if(!(S.days[d] && S.days[d].ok)) backlog++; }
+  const copy = async(n)=>{ const u = hwMe(); const by = (u && (u.employee_name||u.username)) || user.username; setBusy("c"+n); setMsg(null);
+    const e = await vaultRun(by, n); setBusy(""); setMsg(e ? { tone:"bad", text:"✗ "+e } : { tone:"ok", text:"✓ Done — copied and checked." }); await load(); };
+  const look = async()=>{ if(lk.to < lk.from){ setLmsg("✗ The To date is before the From date."); return; }
+    let n = 0; for(let d = lk.from; d <= lk.to; d = idpAddDays(d,1)) n++;
+    const vaultDays = []; for(let d = lk.from; d <= lk.to; d = idpAddDays(d,1)) if(d < cut) vaultDays.push(d);
+    if(vaultDays.length > 7){ setLmsg("✗ More than 7 days from the vault at once would use up the Drive's opening limits. Pick 7 days or fewer before "+fmtDMY(cut)+"."); return; }
+    setBusy("look"); setLmsg(""); setRows(null); const all = [];
+    try{ for(let d = lk.from; d <= lk.to; d = idpAddDays(d,1)){ const inApp = d >= cut || !(S.days[d] && S.days[d].trimmed); const r = await vaultLookDay(lk.kind, d, inApp); r.forEach(x=>all.push({ day:d, from:inApp?"app":"vault", ...x })); }
+      setRows(all); setLkDone(true); setLmsg("✓ "+all.length+" row"+(all.length===1?"":"s")+" · "+n+" day"+(n===1?"":"s"));
+      try{ await logAudit("EXPORT","vault",lk.kind,"Vault look up: "+lk.kind+" "+lk.from+" to "+lk.to+" ("+all.length+" rows)", user.username); }catch(e){} }
+    catch(e){ setLmsg("✗ "+(e.message||e)); }
+    setBusy(""); };
+  const fname = ()=>"Vault_"+lk.kind+"_"+lk.from+"_to_"+lk.to;
+  const xl = ()=>{ const ws = XLSX.utils.json_to_sheet((rows||[]).map(r=>{ const o = {}; Object.entries(r).forEach(([k,v])=>{ o[k] = v && typeof v==="object" ? JSON.stringify(v) : v; }); return o; })); const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, "Look up"); XLSX.writeFile(wb, fname()+".xlsx"); };
+  const pdf = ()=>{ const doc = new window.jspdf.jsPDF({ orientation:"landscape" }); const cols = Object.keys((rows||[])[0]||{}).filter(k=>!/^(old_data|new_data|snapshot|details|raw)$/.test(k)).slice(0,9);
+    doc.setFontSize(12); doc.text("Vault look up — "+((VAULT_LOOK.find(x=>x[0]===lk.kind)||[])[1]||lk.kind)+" — "+fmtDMY(lk.from)+" to "+fmtDMY(lk.to), 10, 12);
+    doc.autoTable({ startY:16, styles:{ fontSize:7, cellPadding:1 }, head:[cols], body:(rows||[]).map(r=>cols.map(c=>{ const v = r[c]; return String(v && typeof v==="object" ? JSON.stringify(v) : (v==null?"":v)).slice(0,120); })) });
+    pdfShow(doc, fname()+".pdf"); };
+  const td = { padding:"5px 8px", borderTop:"1px solid "+colors.border, fontSize:12, verticalAlign:"top" };
+  const cols = rows && rows.length ? Object.keys(rows[0]).filter(k=>!/^(old_data|new_data|snapshot|details|raw)$/.test(k)).slice(0,10) : [];
+  return h("div",{ style:{ padding:"14px 18px", maxWidth:1150 } },
+    h("div",{ style:{ fontSize:18, fontWeight:700 } },"🗄 Vaults — history and audit in the Drive"),
+    h("div",{ style:{ fontSize:12.5, color:colors.muted, margin:"3px 0 10px", lineHeight:1.55 } },
+      "Folder: ", h("b",null, VAULT_ROOT+" › History | Audit | Abnormal Downloads › year › month (12-Dec) › date"), ". Hidden in the 📁 Drive window from everyone but the Super Admins. ",
+      "Every night yesterday is copied and checked. The app keeps "+VAULT_KEEP_DAYS+" days; a day leaves the database only when it is older than that and its copy is checked ✓. There is no limit in the vault — delete old year or month folders in the Drive yourself when you want."),
+    msg ? h(DriveMsg,{ tone:msg.tone }, msg.text) : null,
+    h("div",{ style:{ display:"flex", gap:16, flexWrap:"wrap", fontSize:12.5, margin:"6px 0 10px" } },
+      h("span",null,"Last run: ", h("b",null, S.last ? fmtDMYTime(S.last.at)+" by "+(S.last.by||"?") : "not yet")),
+      S.last && S.last.err ? h("span",{ style:{ color:colors.danger, fontWeight:600 } },"✗ "+S.last.err) : S.last ? h("span",{ style:{ color:"#166534" } },"✓ "+(S.last.copied||0)+" day(s) copied · "+(S.last.trimmed||0)+" day(s) left the database") : null,
+      h("span",null,"Records from: ", h("b",null, S.first ? fmtDMY(S.first) : "—")),
+      h("span",null,"Days still to copy: ", h("b",{ style:{ color:backlog?"#854f0b":"#166534" } }, String(backlog)), backlog ? " (about "+Math.ceil(backlog/VAULT_BACKLOG_PER_NIGHT)+" nights, or press below)" : "")),
+    h("div",{ style:{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:12 } },
+      h("button",{ disabled:!!busy, onClick:()=>copy(0), style:{ ...btnPrimary, opacity:busy?.55:1 } }, busy==="c0" ? "Copying…" : "Copy yesterday now"),
+      backlog ? h("button",{ disabled:!!busy, onClick:()=>copy(10), style:{ ...btnSmall, opacity:busy?.55:1 } }, busy==="c10" ? "Copying…" : "Copy 10 more old days now") : null,
+      h("button",{ onClick:()=>setOpen(true), style:btnSmall },"📁 Open the vault in the Drive"),
+      h("button",{ onClick:load, style:btnSmall },"↻")),
+    h("div",{ style:{ border:"1px solid "+colors.border, borderRadius:8, padding:"10px 12px", marginBottom:12, background:"#fbfaf6" } },
+      h("b",{ style:{ fontSize:14 } },"🔎 Look up"),
+      h("div",{ style:{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap", marginTop:6 } },
+        h("select",{ value:lk.kind, onChange:e=>{ setLk(o=>({ ...o, kind:e.target.value })); setLkDone(false); }, style:{ ...inputStyle, width:260 } }, VAULT_LOOK.map(([k,l])=>h("option",{ key:k, value:k }, l))),
+        "From", h("input",{ type:"date", value:lk.from, onChange:e=>{ setLk(o=>({ ...o, from:e.target.value })); setLkDone(false); }, style:{ ...inputStyle, width:150 } }),
+        "To", h("input",{ type:"date", value:lk.to, onChange:e=>{ setLk(o=>({ ...o, to:e.target.value })); setLkDone(false); }, style:{ ...inputStyle, width:150 } }),
+        h("button",{ disabled:busy==="look" || lkDone, onClick:look, style:{ ...btnPrimary, opacity:(busy==="look"||lkDone)?.55:1 } }, busy==="look" ? "Reading…" : lkDone ? "Shown ✓" : "Show"),
+        rows && rows.length ? h("button",{ onClick:xl, style:btnSmall },"⬇ Excel") : null,
+        rows && rows.length ? h("button",{ onClick:pdf, style:btnSmall },"👁 PDF") : null),
+      h("div",{ style:{ fontSize:11.5, color:colors.muted, marginTop:4 } },"The last "+VAULT_KEEP_DAYS+" days are read from the app. Older days are read from the vault files (up to 7 days at a time — each file opened counts towards the Drive's opening limits)."),
+      lmsg ? h("div",{ style:{ fontSize:12, marginTop:4, color:/^✓/.test(lmsg)?"#166534":colors.danger } }, lmsg) : null,
+      rows && rows.length ? h("div",{ style:{ maxHeight:"45vh", overflow:"auto", marginTop:6, border:"1px solid "+colors.border } }, h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff" } },
+        h("thead",null, h("tr",null, cols.map(c=>h("th",{ key:c, style:{ ...td, background:"#f4f2ea", textAlign:"left", position:"sticky", top:0 } }, c)))),
+        h("tbody",null, rows.slice(0,1000).map((r,i)=>h("tr",{ key:i, style:{ background:/★/.test(r.star||"")?"#fff4d6":"#fff" } }, cols.map(c=>{ const v = r[c]; const t = v && typeof v==="object" ? JSON.stringify(v) : String(v==null?"":v); return h("td",{ key:c, style:td, title:t.length>80?t:undefined }, /(_at|^at)$/.test(c) && /^\d{4}-\d\d-\d\dT/.test(t) ? fmtDMYTime(t) : t.slice(0,80)); })))))) : null),
+    h("b",{ style:{ fontSize:14 } },"Days in the vault"),
+    h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff", border:"1px solid "+colors.border, marginTop:6 } },
+      h("thead",null, h("tr",null, ["Day","History","Audit","Deletions (★)","Abnormal downloads","Copied","In the app"].map((x,i)=>h("th",{ key:i, style:{ ...td, background:"#f4f2ea", textAlign:"left" } }, x)))),
+      h("tbody",null, days.slice(0,60).map(d=>{ const x = S.days[d] || {}; const c = x.counts || {};
+        return h("tr",{ key:d, style:{ background:x.ok?"#fff":"#fdecea" } },
+          h("td",{ style:{ ...td, whiteSpace:"nowrap" } }, fmtDMY(d)),
+          h("td",{ style:td }, x.ok ? "✓ "+(c.task_history||0)+" card lines" : "—"),
+          h("td",{ style:td }, x.ok ? "✓ "+(c.audit_log||0)+" audit · "+(c.login_history||0)+" logins · "+((c.integrity_log||0)+(c.incidents||0)+(c.save_failures||0))+" other" : h("span",{ style:{ color:colors.danger } }, "✗ "+(x.err||"not copied"))),
+          h("td",{ style:td }, String(c.deletions||0)+(c.star?" ("+c.star+" ★)":"")),
+          h("td",{ style:td }, c.abnormal ? h("b",{ style:{ color:"#a3312a" } }, String(c.abnormal)) : "0"),
+          h("td",{ style:{ ...td, whiteSpace:"nowrap" } }, x.at ? fmtDMYTime(x.at)+(x.by?" · "+x.by:"") : ""),
+          h("td",{ style:td }, x.trimmed ? (x.trimmed.errs && x.trimmed.errs.length ? h("span",{ style:{ color:colors.danger }, title:x.trimmed.errs.join("\n") },"partly left — see note") : "left on "+fmtDMY(String(x.trimmed.at).slice(0,10))) : d < cut ? "leaves tonight" : "kept (under "+VAULT_KEEP_DAYS+" days)")); }))),
+    open ? h(DriveWindow,{ user, mode:"browse", startPath:VAULT_ROOT, onClose:()=>setOpen(false) }) : null);
 }
 function IdpFolder(){
   const [saved,setSaved] = useState(null); const [busy,setBusy] = useState(""); const [msg,setMsg] = useState({});
@@ -80489,7 +80724,7 @@ async function sirRelUse(code){
 }
 async function sirAskRelease(rows){
   try{ const top = (rows||[])[0];
-    await notifyPeople(SUPER_ADMIN_NAMES_LIST(), "🔑 "+SIR.name+" asks for a Siren release code — "+(rows||[]).length+" card(s) more than 3 days overdue"+(top?" (oldest "+(top.ref?top.ref+" ":"")+top.title+", "+top.days+" days)":"")+". Make it in Admin › Health › 🚨 Siren escalations.", "info", { kind:"act", open:{ tab:"siren_esc" } });
+    await notifyPeople(SUPER_ADMIN_NAMES_LIST(), "🔑 "+SIR.name+" asks for a Siren release code — "+(rows||[]).length+" card(s) more than 3 days overdue"+(top?" (oldest "+(top.ref?top.ref+" ":"")+top.title+", "+top.days+" days)":"")+". Make it in Maintenance › Health › 🚨 Siren escalations.", "info", { kind:"act", open:{ tab:"siren_esc" } });
     await logAudit("NOTE","siren",SIR.name,"Asked the Super Admins for a Siren release code",SIR.name);
   }catch(e){}
 }
@@ -80500,7 +80735,7 @@ async function sirEscalate(){
     const ref = "SIRESC:"+SIR.name+":"+toISODate(new Date());
     const { data: ex } = await sb.from("audit_log").select("id").eq("record_id",ref).limit(1); if((ex||[]).length) return;
     await logAudit("NOTE","siren",ref,"Siren escalation — "+rows.length+" card(s) more than 3 days overdue",SIR.name);
-    await notifyPeople(SUPER_ADMIN_NAMES_LIST(), "🚨 Siren escalation — "+SIR.name+" has "+rows.length+" card(s) more than 3 days overdue (oldest "+(rows[0].ref?rows[0].ref+" ":"")+rows[0].title+", "+rows[0].days+" days). New task cards are stopped. See Admin › Health › 🚨 Siren escalations.", "info", { kind:"open", open:{ tab:"siren_esc" } });
+    await notifyPeople(SUPER_ADMIN_NAMES_LIST(), "🚨 Siren escalation — "+SIR.name+" has "+rows.length+" card(s) more than 3 days overdue (oldest "+(rows[0].ref?rows[0].ref+" ":"")+rows[0].title+", "+rows[0].days+" days). New task cards are stopped. See Maintenance › Health › 🚨 Siren escalations.", "info", { kind:"open", open:{ tab:"siren_esc" } });
   }catch(e){}
 }
 // ===================================================================================================================
@@ -81838,8 +82073,8 @@ async function mail3ToFor(cn, customer){
 // one place to open the mail for a step ("✉ Send by mail") — refuses plainly when sending is not possible
 async function mail3StepMail(user, opts){
   const cfg = await mail3SendCfg(true); await mailCfgLoad().catch(()=>{});
-  if(!cfg || !cfg.enabled){ appMsgBox("Sending from the app is not switched on yet — a Super Admin ("+saNamesTxt()+") does it in Grid setup › 📮 Mailboxes. Until then send it as before and use Mark sent."); return false; }
-  if(!mail3SendBoxes(user).length){ appMsgBox("Your post has no mailbox to send from. A Super Admin ("+saNamesTxt()+") gives mailboxes to posts in Grid setup › 📮 Mailboxes."); return false; }
+  if(!cfg || !cfg.enabled){ appMsgBox("Sending from the app is not switched on yet — a Super Admin ("+saNamesTxt()+") does it in Email › 📮 Mailboxes. Until then send it as before and use Mark sent."); return false; }
+  if(!mail3SendBoxes(user).length){ appMsgBox("Your post has no mailbox to send from. A Super Admin ("+saNamesTxt()+") gives mailboxes to posts in Email › 📮 Mailboxes."); return false; }
   let atts = [];
   if(opts.makePdf){ try{ atts.push(await mail3CapturePdf(opts.makePdf)); }catch(e){ appMsgBox(String(e.message||e)); return false; } }
   if(opts.files){ try{ for(const f of opts.files) atts.push(await f()); }catch(e){ appMsgBox(String(e.message||e)); return false; } }
@@ -81900,7 +82135,7 @@ function MailCompose({ user, box, to, cc, bcc, subject, body, replyTo, mode, att
       onClose && onClose(); return; }
     const failed = bad.filter(x=>x.status==="failed"), waiting = bad.filter(x=>!["failed","bounced"].includes(x.status));
     const pn = (x)=> rows.length>1 ? "Part "+(rows.indexOf(x)+1)+" of "+rows.length : "The mail";
-    if(failed.length) setErr(failed.map(x=>"✗ "+pn(x)+" did not go: "+(x.error||"")).join("\n")+(/refused access|permission|unauthorized_client/i.test(failed.map(x=>x.error).join(" ")) ? "\n\nThe Google send permission is not in place yet — a Super Admin does the one-time step in Grid setup › 📮 Mailboxes." : "")+"\n\nPress Send again — only what did not go is sent again. The step is ticked only when every part has gone.");
+    if(failed.length) setErr(failed.map(x=>"✗ "+pn(x)+" did not go: "+(x.error||"")).join("\n")+(/refused access|permission|unauthorized_client/i.test(failed.map(x=>x.error).join(" ")) ? "\n\nThe Google send permission is not in place yet — a Super Admin does the one-time step in Email › 📮 Mailboxes." : "")+"\n\nPress Send again — only what did not go is sent again. The step is ticked only when every part has gone.");
     else setErr("Still sending… ("+waiting.length+" of "+rows.length+") — it goes on its own. Press Send again in a minute to check; the step is ticked when every part has gone.");
     if(failed.length){ try{ await notifyPeople([me], "✉ "+f.subject+": "+failed.map(pn).join(", ")+" did not go — open ✉ Mail › ↩ Bounced / not sent.", "action"); }catch(e){} } };
   const send = async()=>{ setErr("");
@@ -81908,8 +82143,8 @@ function MailCompose({ user, box, to, cc, bcc, subject, body, replyTo, mode, att
     if(outs){ setBusy("send"); try{ const q = await sb.from("mail_out_tbl").select("id,status").in("id",outs); const again = (q.data||[]).filter(x=>x.status==="failed").map(x=>x.id);
         if(again.length){ const u = await sb.from("mail_out_tbl").update({ status:"queued", error:null, updated_at:new Date().toISOString() }).in("id",again); if(u.error) throw u.error; }
         await finish(await waitAll(outs), me); }catch(e){ setErr(String(e.message||e)); } setBusy(""); return; }
-    if(!cfg || !cfg.enabled){ setErr("Sending from the app is not switched on yet. A Super Admin switches it on in Grid setup › 📮 Mailboxes (after the one-time Google permission step)."); return; }
-    if(!f.box){ setErr("You have no mailbox to send from. Mailboxes are given to posts in Grid setup › 📮 Mailboxes (Super Admins)."); return; }
+    if(!cfg || !cfg.enabled){ setErr("Sending from the app is not switched on yet. A Super Admin switches it on in Email › 📮 Mailboxes (after the one-time Google permission step)."); return; }
+    if(!f.box){ setErr("You have no mailbox to send from. Mailboxes are given to posts in Email › 📮 Mailboxes (Super Admins)."); return; }
     const all = [...mail3Addr(f.to), ...mail3Addr(f.cc), ...mail3Addr(f.bcc)]; if(!mail3Addr(f.to).length){ setErr("Who is it to? Fill To."); return; }
     const badA = all.find(a=>!mail3OkAddr(a)); if(badA){ setErr("\""+badA+"\" is not a mail address."); return; }
     if(!f.subject.trim()){ setErr("Give the subject."); return; }
@@ -81937,7 +82172,7 @@ function MailCompose({ user, box, to, cc, bcc, subject, body, replyTo, mode, att
       h("span",{style:{flex:1,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}, title || f.subject || "New message"),
       h("span",{title:min?"Open":"Minimise"},min?"▴":"▁"), h("span",{onClick:e=>{ e.stopPropagation(); close(); },title:"Close",style:{fontWeight:700}},"✕")),
     min ? null : h(React.Fragment,null,
-      cfg && !cfg.enabled ? h("div",{style:{background:"#fef7e0",color:"#7a4f00",fontSize:12.5,padding:"6px 16px"}},"Sending from the app is not switched on yet — a Super Admin does it in Grid setup › 📮 Mailboxes. You can still write and Save draft.") : null,
+      cfg && !cfg.enabled ? h("div",{style:{background:"#fef7e0",color:"#7a4f00",fontSize:12.5,padding:"6px 16px"}},"Sending from the app is not switched on yet — a Super Admin does it in Email › 📮 Mailboxes. You can still write and Save draft.") : null,
       h("div",{style:fl}, "From", h("select",{"data-testid":"mc-from",value:f.box,disabled:!!outs,onChange:e=>set("box",e.target.value),style:{...inp,flex:"none",maxWidth:300}}, !boxes.length ? h("option",{value:""},"— no mailbox for your post —") : boxes.map(b=>h("option",{key:b,value:b},b))),
         h("span",{style:{fontSize:11,color:"#888"}},"(mailboxes your post may use)")),
       h("div",{style:fl}, h("span",null,"To",h("span",{style:{color:"#d11"}},"*")), h("input",{"data-testid":"mc-to",value:f.to,disabled:!!outs,onChange:e=>set("to",e.target.value),style:inp}), !showBcc ? h("span",{onClick:()=>setShowBcc(true),style:{cursor:"pointer",fontSize:13}},"Cc Bcc") : null),
@@ -82022,7 +82257,7 @@ function MailboxesScreen({ user }){
     const v = await waitCheck(addr, since); if(!v) return "No answer from the mail program yet — is the new gmail-mail deployed? Press Check again in a minute.";
     if(!v.read || !v.read.ok) return "The app cannot open "+addr+": "+((v.read&&v.read.why)||"")+"\n\nIf the mailbox does not exist yet, create it in the Google Admin console (Users › Add new user) and press Check again.";
     return await saveBoxes(upd(addr, { stage:{ checked_at:new Date().toISOString(), checked_by:me(), send_ok:!!(v.send && v.send.ok) } })); }, "The app can open "+addr+".");
-  const startRead = (addr, days)=> run("read", async()=>{ if(!MAIL.cfg.started) return "Mail reading is not started for the app yet (Grid setup › ✉ Mail › Start reading mail).";
+  const startRead = (addr, days)=> run("read", async()=>{ if(!MAIL.cfg.started) return "Mail reading is not started for the app yet (Email › ✉ Mail settings › Start reading mail).";
     const nb = upd(addr, { active:true, stage:{ reading_at:new Date().toISOString(), reading_by:me() } }); const e = await saveBoxes(nb); if(e) return e;
     const since = new Date().toISOString(); const r = await sb.rpc("mail_box_action",{ p_act:"watch_box", p_box:addr, p_days:Number(days)||0 }); if(r.error) return r.error;
     const v = await waitCheck(addr, since); if(v && v.watch && !v.watch.ok) return "Gmail did not start the alerts for "+addr+": "+v.watch.why; return null; }, "Reading "+addr+" — new mail lands in the app from now on.");
@@ -82085,7 +82320,7 @@ function MailboxesScreen({ user }){
       h("div",{style:sec}, boxes.map(b=>{ const a = String(b.address).toLowerCase(); const s = mbxStage(b); const lab = (MBX_STEPS.find(x=>x[0]===s)||[,""])[1];
         return h("div",{key:a,"data-testid":"mbx-row",onClick:()=>setSel(a),style:{display:"flex",alignItems:"center",gap:10,padding:"9px 10px",borderRadius:10,cursor:"pointer",background:sel===a?"#d3e3fd":"transparent"}},
           h("div",{style:{width:32,height:32,borderRadius:"50%",background:s==="locked"?"#137333":"#0b57d0",color:"#fff",display:"flex",alignItems:"center",justifyContent:"center"}}, s==="locked"?"🔒":"✉"),
-          h("div",{style:{flex:1,minWidth:0}}, h("div",{style:{fontWeight:500}},a), h("div",{style:{fontSize:11.5,color:"#5f6368"}}, (b.stage ? lab : "older setup (Grid setup)")+" · "+(b.posts||[]).map(postLabel).join(", "))),
+          h("div",{style:{flex:1,minWidth:0}}, h("div",{style:{fontWeight:500}},a), h("div",{style:{fontSize:11.5,color:"#5f6368"}}, (b.stage ? lab : "older setup (Email › Mail settings)")+" · "+(b.posts||[]).map(postLabel).join(", "))),
           outs[a] ? h("span",{title:"Mails sent from Gmail directly in the last 30 days",style:{fontSize:11,background:"#fef7e0",color:"#b06000",borderRadius:10,padding:"1px 7px"}},"⚠ "+outs[a]) : null); })),
       h("div",{style:sec}, !B ? h("div",{style:{color:"#5f6368"}},"Pick a mailbox, or ＋ Add a mailbox.") : h("div",null,
         h("div",{style:{fontSize:18,marginBottom:4}}, sel), h("div",{style:{fontSize:12.5,color:"#5f6368",marginBottom:6}},
@@ -82240,7 +82475,7 @@ function MailScreen({ user }){
       h("button",{onClick:load,style:btnSmall},"↻ Refresh"),
       h("span",{style:{fontSize:11.5,color:colors.muted}}, all ? "You see all mail (Super Admin)." : "For your posts: "+(posts.map(postLabel).join(", ")||"none")+(mineIds.size?" · and mail on your cards":""))),
     !MAIL.cfg.started ? h("div",{"data-testid":"mail-not-started",style:{background:"#fff4d6",borderBottom:"1px solid #e5c76b",padding:"6px 12px",fontSize:12.5}},
-      "Not started yet — the app does not read the mailboxes until a Super Admin presses ", h("b",null,"Start reading mail"), " in Grid setup › ✉ Mail. Test mails made there show here.") : null,
+      "Not started yet — the app does not read the mailboxes until a Super Admin presses ", h("b",null,"Start reading mail"), " in Email › ✉ Mail settings. Test mails made there show here.") : null,
     err ? h("div",{style:{color:colors.danger,fontSize:13,padding:"6px 12px"}},err) : null,
     h("div",{style:{flex:1,display:"flex",minHeight:0}},
       // folders
@@ -82300,7 +82535,7 @@ function MailScreen({ user }){
               h("b",{style:{fontSize:12.5}},"Enquiry made in CRM",h("span",{style:{color:"#d11"}}," *")),
               h("input",{"data-testid":"mail-enq-no",value:enqNo,onChange:e=>setEnqNo(e.target.value),placeholder:"ENQ-261218-05",style:{...inputStyle,width:150}}),
               h("button",{"data-testid":"mail-enq-done",disabled:busy || !enqNo.trim(),onClick:()=>enquiryMade(enqNo),style:{...btnSmall,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c"}},"✓ Enquiry made"),
-              h("button",{"data-testid":"mail-enq-create",disabled:busy || !MAIL.cfg.auto_enquiry,onClick:()=>setEnqForm(true),title:MAIL.cfg.auto_enquiry?"Opens the enquiry form filled from this mail":"Off during the trial — a Super Admin turns it on (Grid setup › ✉ Mail, or Go on the trial-end siren)",style:btnSmall},"＋ Create enquiry"+(MAIL.cfg.auto_enquiry?"":" (off)")),
+              h("button",{"data-testid":"mail-enq-create",disabled:busy || !MAIL.cfg.auto_enquiry,onClick:()=>setEnqForm(true),title:MAIL.cfg.auto_enquiry?"Opens the enquiry form filled from this mail":"Off during the trial — a Super Admin turns it on (Email › ✉ Mail settings, or Go on the trial-end siren)",style:btnSmall},"＋ Create enquiry"+(MAIL.cfg.auto_enquiry?"":" (off)")),
               e2qCan(user, posts) ? h("button",{"data-testid":"mail-e2q",disabled:busy,onClick:()=>{ window.__e2qMail = m; appOpenTab("e2q"); },title:"Read this enquiry (read sheet, hurdles) and make the quote — Suggest only or Auto-build draft",style:{...btnSmall,marginLeft:6,borderColor:"#b9a4e6",color:"#4b2a9a",fontWeight:600}},"📨 Enquiry to quote") : null) : null,
             m.kind==="po_loi" || m.kind==="post_order" || m.kind==="unmatched" ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}},
               h("b",{style:{fontSize:12.5}},"Contract / quote no."),
@@ -82575,7 +82810,7 @@ function E2QScreen({ user }){
       h("span",null,"Posts that use it"), h("input",{value:cfgEd.posts,onChange:e=>setCfgEd({ ...cfgEd, posts:e.target.value, _clean:false }),style:inputStyle}),
       h("span",null,"Hurdle lines due in (days)"), h("input",{type:"number",min:1,value:cfgEd.stale_days,onChange:e=>setCfgEd({ ...cfgEd, stale_days:e.target.value, _clean:false }),style:{...inputStyle,width:90}}),
       h("span",null), h("div",null, h("button",{"data-testid":"e2q-cfg-save",disabled:!!cfgEd._clean,onClick:saveCfg,style:{...btnPrimary,padding:"6px 14px"}},"Save settings"), cfgMsg ? h("span",{style:{marginLeft:8,fontSize:12}},cfgMsg) : null,
-        h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:4}},"Post keys as in Setup › Posts (e.g. design_estimation, estimation_head, technical_head). Assist also needs the post ticked in Grid setup › ✉ Mail › ✨ Ask & Assist."))) : null,
+        h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:4}},"Post keys as in Setup › Posts (e.g. design_estimation, estimation_head, technical_head). Assist also needs the post ticked in Email › ✉ Mail settings › ✨ Ask & Assist."))) : null,
     view==="learn" ? h(E2QLearning,{ user, rows }) :
     !shown.length ? h("div",{style:{color:colors.muted,padding:"14px 0"}},"Nothing yet.") :
     h("table",{style:{borderCollapse:"collapse",width:"100%"}},
@@ -82888,7 +83123,7 @@ function GridMailScreen({ user }){
     const r = await sb.from("mail_tbl").select("id,subject,kind,route_posts,route_reason,card_ids,card_error,created_at,status").eq("is_test",true).order("id",{ ascending:false }).limit(30);
     setOk(!r.error); setTests(r.data||[]); };
   useEffect(()=>{ load(); },[]);
-  if(!user || user.role!=="super_admin") return h("div",{style:{padding:20,color:colors.danger}},"Grid setup › ✉ Mail is for the Super Admins.");
+  if(!user || user.role!=="super_admin") return h("div",{style:{padding:20,color:colors.danger}},"Email › ✉ Mail settings is for the Super Admins.");
   if(boxes==null || rules==null) return h("div",{style:{padding:20,color:colors.muted}},"Loading…");
   const c = MAIL.cfg;
   const run = async(f, okText)=>{ setBusy(true); setMsg(""); const e = await f(); setBusy(false); if(e) setMsg("✗ "+(e.message||e)); else { setMsg("✓ "+okText); mailSaved(); force(x=>x+1); } };
@@ -82936,7 +83171,7 @@ function GridMailScreen({ user }){
   const sec = { border:"1px solid "+colors.border, borderRadius:8, background:"#fff", padding:12, marginBottom:12 };
   const setR = (patch)=>{ setRules({ ...rules, ...patch }); setRDirty(true); };
   return h("div",{"data-testid":"grid-mail",style:{padding:"12px 16px",maxWidth:1100}},
-    h("h2",{style:{margin:"0 0 8px",fontSize:19}},"✉ Mail — Grid setup"),
+    h("h2",{style:{margin:"0 0 8px",fontSize:19}},"✉ Mail settings"),
     ok===false ? h("div",{style:{color:colors.danger,marginBottom:8}},"Run "+MAIL_SQL+" (both companies) first, then press ↻ Refresh.") : null,
     msg ? h("div",{"data-testid":"grid-mail-msg",style:{color:/^✗/.test(msg)?colors.danger:"#0f6e56",marginBottom:8,fontSize:13}},msg) : null,
     h("div",{style:sec}, h("b",null,"Reading mail: "),
@@ -87070,7 +87305,7 @@ function InsightsModal({ row, k, label, X, user, me, onClose, onChanged }){
         : !chk.rows.length ? h("b",{style:{color:"#0f5f4a"}},"🩺 All in order — nothing to fix on "+row.cn+".")
         : h(React.Fragment,null, h("b",null,"🩺 Check this order: "+chk.rows.filter(x=>x.action!=="flag").length+" fixed, "+chk.rows.filter(x=>x.action==="flag").length+" to look at"),
             chk.rows.map(x=>h("div",{key:x.log_id,style:{marginTop:3}}, h("span",{style:{fontWeight:700,color:x.action==="flag"?"#a3312a":"#0f5f4a"}}, x.action==="flag"?"⚠ look at · ":"✓ fixed · "), x.detail)),
-            h("div",{style:{color:colors.muted,marginTop:4}},"Every fix is in Admin › Logs › Integrity Log, with Put back."))) : null,
+            h("div",{style:{color:colors.muted,marginTop:4}},"Every fix is in Maintenance › Integrity › Integrity Log, with Put back."))) : null,
       h("div",{style:{padding:"10px 18px 0"}}, h("div",{style:{fontSize:12.5,fontWeight:700}},"Order note"),
         h(InsNoteBox,{ cn:row.cn, lineKey:"order", lineName:"Order note", X, me, onWide:setWide, placeholder:"Note on this order — type or 🎤 speak (also shows under the contract number)" })),
       h("div",{style:{display:"grid",gridTemplateColumns:wide?"minmax(0,1fr)":"repeat(auto-fit,minmax(300px,1fr))",gap:12,padding:"12px 18px"}},
