@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-21T08:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-21T10:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -31121,8 +31121,8 @@ async function resolveWinCreditContext(referenceNumber){
     }
     // 137: no register line -> the customer's tab
     if(regGridOn() && !(out.tabFses && out.tabFses.length) && out.company){
-      const tabsQ = regTabsFor(out.company.billing_country, out.company.billing_state, false).map(t=>t.tab_name);
-      out.tabFses = regAddrPeople(out.company.billing_country, out.company.billing_state, "FSE"); out.tabName = tabsQ[0] || "";   // 185h
+      const tabsQ = regTabsFor(out.company.billing_country, regSt(out.company), false).map(t=>t.tab_name);
+      out.tabFses = regAddrPeople(out.company.billing_country, regSt(out.company), "FSE"); out.tabName = tabsQ[0] || "";   // 185h
     }
     if(out.tabFses && out.tabFses.length){ out.resolved = out.tabFses[0]; out.resolvedIsFse = out.tabFses.length===1; out.ruleScope = null; }
   }catch(e){ console.error("resolveWinCreditContext failed", e); }
@@ -32259,9 +32259,9 @@ async function mayAmendFreely(user, customerName){
     const me = u && u.employee_name; if(!me) return false;
     const { data: sc } = await sb.from("post_holder_tbl").select("employee_name").eq("post_key","sales_coordinator");
     if((sc||[]).some(r=>r.employee_name===me)) return true;
-    const { data: co } = await sb.from("companies").select("owner_employee_name,billing_country,billing_state").eq("company_name",customerName||"").limit(1).maybeSingle();
+    const { data: co } = await sb.from("companies").select("owner_employee_name,billing_country,billing_state,zone").eq("company_name",customerName||"").limit(1).maybeSingle();
     if(co && co.owner_employee_name===me) return true;
-    if(co){ await regLoad(); if(regRegionsOn() ? regAddrPeople(co.billing_country, co.billing_state).includes(me) : regAnyTabsFor(co.billing_country, co.billing_state).some(t=>REG.people.some(p=>p.tab_name===t.tab_name && p.employee_name===me))) return true; }   // 185h
+    if(co){ await regLoad(); if(regRegionsOn() ? regAddrPeople(co.billing_country, regSt(co)).includes(me) : regAnyTabsFor(co.billing_country, regSt(co)).some(t=>REG.people.some(p=>p.tab_name===t.tab_name && p.employee_name===me))) return true; }   // 185h
   }catch(e){ console.warn("Amend rights not read", e); }
   return false;
 }
@@ -32491,6 +32491,10 @@ function CustomerCompanyForm({ initial, onCancel, onSaved, user, onUseExisting }
     if((regIsIndia(f.billing_country) || ["uae","unitedarabemirates"].includes(regKey(f.billing_country))) && (!String(f.billing_state||"").trim() || /^other\s*territory$/i.test(String(f.billing_state).trim()))){
       alert((regIsIndia(f.billing_country)?"State":"Emirate")+" is required for a customer in "+f.billing_country+" \u2014 the Quote Register tab and the sales owner are decided by it."); return; }
     if(addContact && !contactF.contact_name.trim()){ alert("Contact name is required (or uncheck \"Add a contact too\")."); return; }
+    // 2026-12-21T10:00:00Z SERVED-BY ZONE: a zone that differs from the state's zone needs a reason; the Sales Head post is told
+    let zoneWhy = ""; { try{ await regLoad(); }catch(e){} const sn = regServedNote(f); const was = initial ? regServedNote(initial) : "";
+      if(sn && (sn!==was || regZnorm(f.zone)!==regZnorm(initial && initial.zone))){ zoneWhy = (prompt(f.billing_state+" is in the "+(REG.zoneByState[regKey(f.billing_state)]||"?")+" zone, but you set this customer's zone to "+f.zone+".\nIts quotes will go on the "+f.zone+" tab and to that team.\n\nWhy is this customer served by "+f.zone+"? (the Sales Head is told)")||"").trim();
+        if(zoneWhy.length<3){ alert("Give the reason this customer is served by "+f.zone+" — or set the zone back to the state's zone."); return; } } }
     setSaving(true);
     try {
       let savedContact = null;
@@ -32498,6 +32502,7 @@ function CustomerCompanyForm({ initial, onCancel, onSaved, user, onUseExisting }
         const {id,...rest} = f;
         if(initial && (initial.owner_employee_name||"")!==(f.owner_employee_name||"")) rest.owner_source = "Manual";   // 137: kept when owners follow the register tabs
         await sb.from("companies").update(rest).eq("id",id);
+        if(zoneWhy){ try{ await logAudit("UPDATE","companies",String(id),f.company_name+": served by "+f.zone+" (state "+f.billing_state+") — "+zoneWhy, user?.username||"unknown"); await loadPostPeople(); const sh = postHolders("sales_head")||[]; if(sh.length) await notifyPeople(sh, "🧭 "+f.company_name+" ("+f.billing_state+") is now served by "+f.zone+" — set by "+(user?.employee_name||user?.username||"")+": "+zoneWhy+". Change it back on the customer if it is wrong.", "info"); REG.loaded = 0; }catch(e){} }
         if(initial && (initial.owner_employee_name||"")!==(f.owner_employee_name||"")){
           await logOwnershipChange(f.company_name, initial.owner_employee_name||"", f.owner_employee_name||"", "Manual", user?.username||"unknown");
         }
@@ -32508,6 +32513,7 @@ function CustomerCompanyForm({ initial, onCancel, onSaved, user, onUseExisting }
         if(handOwner){ payload.owner_employee_name = f.owner_employee_name; payload.owner_source = "Manual"; }
         const { error } = await sb.from("companies").insert(payload);
         if(error) throw error;
+        if(zoneWhy){ try{ await logAudit("INSERT","companies",payload.company_name,payload.company_name+": served by "+f.zone+" (state "+f.billing_state+") — "+zoneWhy, user?.username||"unknown"); await loadPostPeople(); const sh = postHolders("sales_head")||[]; if(sh.length) await notifyPeople(sh, "🧭 New customer "+payload.company_name+" ("+f.billing_state+") is served by "+f.zone+" — "+zoneWhy+".", "info"); REG.loaded = 0; }catch(e){} }
         if(payload.owner_employee_name) await logOwnershipChange(payload.company_name, "", payload.owner_employee_name, "Auto", user?.username||"unknown");
         if(overrideRef.current){   // 126: duplicate warning overridden -> audit + Super Admins told
           const o = overrideRef.current; const list = o.hits.map(x=>x.company_name+" ("+x.why+")").join("; ");
@@ -32676,7 +32682,8 @@ function CustomerCompanyForm({ initial, onCancel, onSaved, user, onUseExisting }
       h("div",{style:{display:"flex",gap:10,marginBottom:8}},
         h("div",{style:{flex:1}},
           h("div",{style:{fontSize:10,color:colors.muted,marginBottom:2}},"Zone * "+(f.billing_state||f.billing_country?"(auto-set from address below, editable)":"")),
-          h(MasterSelect,{value:f.zone,onChange:v=>set("zone",v),options:zoneOptions,table:"zone_tbl",valueCol:"value",fieldLabel:"Zone",placeholder:"Select zone…",style:{padding:"7px 9px",fontSize:12},refreshOptions:loadZones})
+          h(MasterSelect,{value:f.zone,onChange:v=>set("zone",v),options:zoneOptions,table:"zone_tbl",valueCol:"value",fieldLabel:"Zone",placeholder:"Select zone…",style:{padding:"7px 9px",fontSize:12},refreshOptions:loadZones}),
+          (()=>{ const n = REG.zoneByState && f.billing_state ? regServedNote(f) : ""; return n ? h("div",{"data-testid":"co-served-zone",style:{fontSize:10.5,color:"#854f0b",marginTop:3}},"⚑ "+n+" — its quotes go on the "+regZnorm(f.zone).replace(/^./,c=>c.toUpperCase())+" tab, not by the state") : null; })()   // 2026-12-21T10:00:00Z
         ),
         h("div",{style:{flex:1}})
       ),
@@ -32703,9 +32710,9 @@ function CustomerCompanyForm({ initial, onCancel, onSaved, user, onUseExisting }
             h("option",{value:""},"—"),
             employeeOptionsForOwner.map(name=>h("option",{key:name,value:name},name))
           ),
-          (regRegionsOn() && f.billing_country) ? (()=>{ const r = regRegionFor(f.billing_country, f.billing_state);   // 185h
+          (regRegionsOn() && f.billing_country) ? (()=>{ const r = regRegionFor(f.billing_country, regSt(f));   // 185h
             return h("div",{style:{fontSize:10.5,color:colors.muted,marginTop:3}},"Sales region: "+(r?r.region_name:"none")+" \u00b7 covered by "+((r?regRegionPeople(r.id):[]).join(", ")||"nobody yet")); })() :
-          (()=>{ const ts = (REG.tabs.length && f.billing_country) ? regAnyTabsFor(f.billing_country, f.billing_state) : [];   // 137
+          (()=>{ const ts = (REG.tabs.length && f.billing_country) ? regAnyTabsFor(f.billing_country, regSt(f)) : [];   // 137
             return ts.length ? h("div",{style:{fontSize:10.5,color:colors.muted,marginTop:3}},"Quote Register tab: "+ts.map(t=>regTabLabel(t.tab_name)).join(" / ")+(regGridOn()?" \u00b7 covered by "+(Array.from(new Set(ts.flatMap(t=>regPeople(t.tab_name))))).join(", ")||"nobody yet":"")) : null; })()
         )
       ),
@@ -41485,6 +41492,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"21 Dec 2026", summary:"Built on 2026-12-21T10:00:00Z, on top of 2026-12-21T08:00:00Z. No SQL. SERVED-BY ZONE (Sonia, Shri Svastika Exports): a customer's own Zone (North / South / West / East on the customer form) now decides its Quote Register tab and sales region when it differs from its state's zone — e.g. a Rajasthan customer (state West) served by North. Setting a zone that differs from the state asks why; the Sales Head post gets a bell and it is in the audit log. The customer form shows “⚑ Rajasthan · served by North”. The States and Zones master stays the rule for everyone else." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T08:00:00Z, on top of 2026-12-21T06:00:00Z. No SQL. STAGE FIXES: (A) an order shipped in part on a DC with no lot shows “part: x of y Nos despatched” and stays in Production review (260160, 250083, 260121, 260070, 260117); (B) the Order Status board follows the route-card rule like every other screen, and a closed OA's unshipped lot no longer sits at Ready; (C) the OA step strip, Order Processing Review, Orders by stage and the production lists no longer show an order at a buying / BOM step once a DC, despatch or route card has moved it on; (D) Work Orders: the “Despatched — payment awaited” chip counts DCs with no lot, and orders paid in full leave the list; (E) Pending orders shows the hold reason. PARKED ORDERS (#69): one step clock — a hold whose reason pauses the clock means nobody is late: no late, no chase, no Remind; only the hold review once its date comes; the clock restarts from the release date; night check lists any paused order still chased. DOCUMENT TRAIL (#68): one trail order (Rev, day, order of entry) and one stamping rule (a back-dated entry never sorts before an entry made earlier that day); night check; 260164-GAD corrected. CASTING SPECS (#64, #66): Setup › 🧹 Masters to fix › Casting specs — map old casting specs on open POs to Casting-<model>, with suggestions; three clear messages; a casting GRN line with an unmapped master saves with “casting weight check pending” and a card to the Technical Head post; new PO lines take only Casting-<model with a casting line>; night list. PATTERNS & CONSUMABLES (#70): a Pattern PO line asks for the casting model and the spec becomes Pattern-<model> (added to the master by the app); old pattern specs to confirm; consumable shapes (one list) — their requests go to the Purchase Manager post, who also adds their specs; shape / spec merge and Grade needed switch on the same screen." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T06:00:00Z, on top of 2026-12-21T04:00:00Z. No SQL. OLDER HISTORY INSIDE THE SCREENS: (1) a task card keeps its whole history in the app as long as the card is on a board — the vault job only removes history lines of cards no longer on the boards (finished cards are archived with their history by the nightly 90-day purge). (2) Activity & Risk Report and Delete Activity Report: when the dates reach past the 30 days kept in the app, a strip says how many days live in the vault and adds them to the report, 7 days a press (Super Admins). Document history reads the document records, not the audit log, so it is complete already." },
   { date:"21 Dec 2026", summary:"Built on 2026-12-21T04:00:00Z, on top of 2026-12-21T02:00:00Z. No SQL, no server change. MENUS: Grid setup is gone. New menus — 📁 Drive (everyone; ⚙ Drive setup for Super Admins), ✉ Email (Mail settings, Mailboxes — Super Admins), 🔐 Permissions (Rights Grid, Access, Permissions, Deletion and Authorization Codes, Code endorsements), 🛠 Maintenance (Super Admins only: Health with 🚨 Incidents, Background jobs, Structure check, Siren escalations; Integrity; Logs; Data with 🗄 Vaults; Settings › Timings). Admin keeps Users and Company configuration. Admins who are not Super Admins get a read-only Logs menu (Login History, Audit Log). These menus are never folded into Tools. INCIDENTS are for Super Admins only — the 🚨 ribbon button and pop-ups no longer go to the Incident watch or App support posts. DRIVE SPLIT: Drive setup has Browse from (where the Drive window opens; empty = the top of the Drive) separate from the Customer documents folder. VAULT: App_History_Audit_Vault at the top of the Drive (History / Audit / Abnormal Downloads › year › 12-Dec › date), hidden from everyone but the Super Admins; a night job copies yesterday and checks the copy; the app keeps 30 days; a day leaves the database only after its copy is checked; deletions.csv with ★ masters and money first; Maintenance › 🗄 Vaults with Look up (Excel / PDF). The old 7-day audit trim is stopped. A ★ master or money deletion sends a bell to the Super Admins the same day." },
@@ -48322,6 +48330,8 @@ async function regLoad(force){
     REG.tabs = t.error ? [] : (t.data||[]);
     REG.people = p.error ? [] : (p.data||[]);
     REG.zoneByState = {}; ((z&&z.data)||[]).forEach(r=>{ if(r.state) REG.zoneByState[regKey(r.state)] = String(r.zone||"").toLowerCase(); });
+    try{ const cz = await fetchPaged(()=>sb.from("companies").select("id,company_name,zone,billing_country")); REG.coZone = new Map(); REG.coZoneN = new Map();   // 2026-12-21T10:00:00Z served-by zone
+      (cz||[]).forEach(c=>{ const v = regZnorm(c.zone); if(!v || !REG_IN_ZONES.includes(v) || !regIsIndia(c.billing_country)) return; REG.coZone.set(String(c.id), v); if(c.company_name) REG.coZoneN.set(regKey(c.company_name), v); }); }catch(e){}
     // 185h: Sales Regions and their people; which one decides owners
     const [sr,sp,ss] = await Promise.all([
       sb.from("sales_region_tbl").select("*").order("sort_order"),
@@ -48335,12 +48345,21 @@ async function regLoad(force){
   REG.loaded = Date.now();
   return REG;
 }
+// 2026-12-21T10:00:00Z SERVED-BY ZONE: a customer's own Zone (on the customer form) decides its India zone when it differs from its state's
+// zone — e.g. a Rajasthan customer (state: West) served by North. The state master stays the rule for everyone else.
+const REG_IN_ZONES = ["north","south","west","east"];
+const regZnorm = (z)=> String(z||"").toLowerCase().trim().replace(/^india\s*[-–]\s*/,"");
+function regZoneOf(state){ const s = String(state||""); return s.indexOf("@zone:")===0 ? s.slice(6) : (REG.zoneByState[regKey(state)] || ""); }
+function regSt(co){ if(!co) return ""; const st = co.billing_state||""; if(!regIsIndia(co.billing_country)) return st;
+  let z = regZnorm(co.zone); if(!z && co.id!=null && REG.coZone) z = REG.coZone.get(String(co.id))||""; if(!z && co.company_name && REG.coZoneN) z = REG.coZoneN.get(regKey(co.company_name))||"";
+  if(!z || !REG_IN_ZONES.includes(z)) return st; const sz = REG.zoneByState[regKey(st)]||""; return sz && sz.includes(z) ? st : "@zone:"+z; }
+const regServedNote = (co)=>{ const x = regSt(co); return x.indexOf("@zone:")===0 ? (co.billing_state||"")+" · served by "+x.slice(6).replace(/^./,c=>c.toUpperCase()) : ""; };
 function regTabMatches(tab, country, state){
   const ck = regKey(country); if(!ck) return false;
   if(tab.is_catchall) return !regIsIndia(country);
   const cs = regList(tab.accepts_countries); if(!cs.length || !cs.includes(ck)) return false;
   const ss = regList(tab.accepts_states); if(ss.length && !ss.includes(regKey(state))) return false;
-  if(tab.accepts_zone){ const z = REG.zoneByState[regKey(state)] || ""; if(!z.includes(String(tab.accepts_zone).toLowerCase().trim())) return false; }
+  if(tab.accepts_zone){ const z = regZoneOf(state); if(!z.includes(String(tab.accepts_zone).toLowerCase().trim())) return false; }
   return true;
 }
 // Open tabs that take this customer. A specific tab always beats the catch-all (Exports - OTHERS).
@@ -48363,7 +48382,7 @@ function regRegionScore(r, country, state){
   if(r.is_catchall) return regIsIndia(country) ? 0 : 1;
   const cs = regList(r.countries); if(cs.length && !cs.includes(ck)) return 0;
   const ss = regList(r.states); if(ss.length) return ss.includes(regKey(state)) ? 4 : 0;
-  if(String(r.india_zone||"").trim()){ const z = REG.zoneByState[regKey(state)] || ""; return z.includes(String(r.india_zone).toLowerCase().trim()) ? 3 : 0; }
+  if(String(r.india_zone||"").trim()){ const z = regZoneOf(state); return z.includes(String(r.india_zone).toLowerCase().trim()) ? 3 : 0; }
   return cs.length ? 2 : 0;
 }
 function regRegionFor(country, state, regions){
@@ -48387,8 +48406,8 @@ function regOwnerFor(country, state){
 const regMyTabs = (name)=> regRegionsOn() ? Array.from(new Set(REG.rpeople.filter(p=>p.employee_name===name).map(p=>"R:"+p.region_id)))
   : Array.from(new Set(REG.people.filter(p=>p.employee_name===name).map(p=>p.tab_name)));
 const regCompanyInTabs = (co, tabNames)=>{
-  if((tabNames||[]).some(k=>String(k).startsWith("R:"))){ const r = regRegionFor(co.billing_country, co.billing_state); return !!r && tabNames.includes("R:"+r.id); }
-  return regAnyTabsFor(co.billing_country, co.billing_state).some(t=>tabNames.includes(t.tab_name)); };
+  if((tabNames||[]).some(k=>String(k).startsWith("R:"))){ const r = regRegionFor(co.billing_country, regSt(co)); return !!r && tabNames.includes("R:"+r.id); }
+  return regAnyTabsFor(co.billing_country, regSt(co)).some(t=>tabNames.includes(t.tab_name)); };
 const regTabLabel = (n)=> String(n||"").trim().replace(/,\s*$/,"");
 function regTabDescribe(t){
   if(!t) return "";
@@ -48711,14 +48730,15 @@ function QuoteRegisterScreen({ user, onOpenQuote, onStartQuote, onOpenCard, gate
     // 149: a tab with an owner on each line (Tenders): the FSE is compulsory; any customer from its countries
     if(t && t.owner_per_line){
       if(!String(d.line_fse||"").trim()) bad.push("Pick the FSE who owns this "+regTabLabel(t.tab_name)+" line (Telecaller is optional).");
-      if(d.company_id && d.country && String(t.accepts_countries||"").trim() && !regTabMatches({ ...t, accepts_zone:"", accepts_states:t.accepts_states }, d.country, d.state))
+      if(d.company_id && d.country && String(t.accepts_countries||"").trim() && !regTabMatches({ ...t, accepts_zone:"", accepts_states:t.accepts_states }, d.country, regSt({ id:d.company_id, company_name:d.customer_name, billing_country:d.country, billing_state:d.state })))
         bad.push(d.customer_name+" is in "+[d.state, d.country].filter(Boolean).join(", ")+". This tab, "+regTabLabel(t.tab_name)+", takes "+regTabDescribe(t)+".");
     }
     // wrong tab
     if(t && !t.owner_per_line && d.company_id && d.country){
-      const allowed = regTabsFor(d.country, d.state, t.is_emf);
+      const dSt = regSt({ id:d.company_id, company_name:d.customer_name, billing_country:d.country, billing_state:d.state });   // 2026-12-21T10:00:00Z served-by zone
+      const allowed = regTabsFor(d.country, dSt, t.is_emf);
       if(!allowed.some(x=>x.tab_name===t.tab_name)){
-        const where = [d.state, d.country].filter(Boolean).join(", ");
+        const where = [d.state+(dSt.indexOf("@zone:")===0 ? " (served by "+dSt.slice(6).replace(/^./,c=>c.toUpperCase())+")" : ""), d.country].filter(Boolean).join(", ");
         if(allowed.length) bad.push(d.customer_name+" is in "+where+". Use the "+allowed.map(x=>regTabLabel(x.tab_name)+" tab ("+x.prefix+"…)").join(" or ")+". This tab, "+regTabLabel(t.tab_name)+", is for "+regTabDescribe(t)+".");
         else bad.push("No open "+(t.is_emf?"EMF ":"")+"tab takes customers from "+where+". Ask the Super Admin to add it to a tab (Setup → CRM → Register Tabs).");
       }
@@ -48925,13 +48945,13 @@ function QuoteRegisterScreen({ user, onOpenQuote, onStartQuote, onOpenCard, gate
     "legacy_quotes_tbl.reference_number":"Legacy quote", "quote_outcomes.reference_number":"Won / lost record", "register_line_tbl":"Quote Register line (new line; the old one struck off)" };
   const rnLabel = (k)=> RN_LABEL[k] || k.replace(/_tbl\b/g,"").replace(/\.reference_number$/,"").replace(/[._]/g," ");
   const openRn = async(line)=>{ const t0 = tabs.find(x=>x.tab_name===line.tab_name) || tabs.find(x=>x.is_open);
-    const sug = regTabsFor(line.country, line.state, !!(t0&&t0.is_emf)); const t1 = sug[0] || t0;
+    const sug = regTabsFor(line.country, regSt({ id:line.company_id, company_name:line.customer_name, billing_country:line.country, billing_state:line.state }), !!(t0&&t0.is_emf)); const t1 = sug[0] || t0;
     setRn({ line, tab:t1?t1.tab_name:"", no: t1 ? await nextNo(t1) : "", why:"", preview:null, err:"", busy:false }); };
   const rnTabCheck = (x)=>{ const t1 = tabs.find(tt=>tt.tab_name===x.tab); if(!t1) return "Pick a tab.";
     const n = regNorm(x.no); const px = (n.match(/^[A-Z]+/)||[""])[0];
     if(!n) return "Give the new number."; if(t1.prefix && !regTabPrefixes(t1).includes(px)) return px+"\u2026 numbers are not used on "+regTabLabel(t1.tab_name)+" (it uses "+regTabPrefixes(t1).join("\u2026 or ")+"\u2026).";   // 185h
     if(n===regNorm(x.line.quote_no)) return "That is the same number.";
-    if(!t1.owner_per_line && x.line.country){ const ok = regTabsFor(x.line.country, x.line.state, !!t1.is_emf).some(tt=>tt.tab_name===t1.tab_name);
+    if(!t1.owner_per_line && x.line.country){ const ok = regTabsFor(x.line.country, regSt({ id:x.line.company_id, company_name:x.line.customer_name, billing_country:x.line.country, billing_state:x.line.state }), !!t1.is_emf).some(tt=>tt.tab_name===t1.tab_name);
       if(!ok) return x.line.customer_name+" is in "+[x.line.state,x.line.country].filter(Boolean).join(", ")+" \u2014 "+regTabLabel(t1.tab_name)+" does not take it. Fix the customer's state / emirate first (Edit Customer), or pick the tab that takes it."; }
     return ""; };
   const rnPreview = async()=>{ const e0 = rnTabCheck(rn); if(e0){ setRn(x=>({...x,err:e0,preview:null})); return; }
@@ -49184,17 +49204,17 @@ function SalesRegionsPeopleScreen({ user, onGoToTab }){
       const rp = []; Object.keys(cur).forEach(rid=>Object.keys(cur[rid]||{}).forEach(n=>rp.push({ region_id:rid, employee_name:n, role:cur[rid][n] })));
       const cnt = {}; const rows2 = [];
       cos.forEach(c=>{
-        const r = regRegionFor(c.billing_country, c.billing_state, regions);
+        const r = regRegionFor(c.billing_country, regSt(c), regions);
         if(r) cnt[r.id] = (cnt[r.id]||0)+1;
-        const tabF = Array.from(new Set(regTabsFor(c.billing_country, c.billing_state, false).flatMap(t=>regPeople(t.tab_name,"FSE"))));
+        const tabF = Array.from(new Set(regTabsFor(c.billing_country, regSt(c), false).flatMap(t=>regPeople(t.tab_name,"FSE"))));
         const regF = r ? regRegionPeople(r.id,"FSE",rp) : [];
         if(tabF.join(", ")!==regF.join(", ")) rows2.push({ Customer:c.company_name, Country:c.billing_country||"", "State / emirate":c.billing_state||"",
-          "Register tab": regTabsFor(c.billing_country, c.billing_state, false).map(t=>regTabLabel(t.tab_name)).join(" / "), "FSE by tab (today)":tabF.join(", "),
+          "Register tab": regTabsFor(c.billing_country, regSt(c), false).map(t=>regTabLabel(t.tab_name)).join(" / "), "FSE by tab (today)":tabF.join(", "),
           "Sales region":r?r.region_name:"(none)", "FSE by region":regF.join(", "), "Account owner now":c.owner_employee_name||"", "Owner set by hand": String(c.owner_source||"").toLowerCase()==="manual" ? "yes" : "" });
       });
       const covers = (r)=> r.is_catchall ? "Any country outside India no other region takes" : [r.countries, r.states, r.india_zone?("India zone "+r.india_zone):""].filter(Boolean).join(" · ");
       const rows1 = regions.map(r=>({ Region:r.region_name, Zone:r.zone_label||"", Covers:covers(r), FSE:regRegionPeople(r.id,"FSE",rp).join(", "), Telecaller:regRegionPeople(r.id,"TC",rp).join(", "), Customers:cnt[r.id]||0, "In use":r.is_active===false?"no":"yes" }));
-      const none = cos.filter(c=>!regRegionFor(c.billing_country, c.billing_state, regions)).map(c=>({ Customer:c.company_name, Country:c.billing_country||"", "State / emirate":c.billing_state||"" }));
+      const none = cos.filter(c=>!regRegionFor(c.billing_country, regSt(c), regions)).map(c=>({ Customer:c.company_name, Country:c.billing_country||"", "State / emirate":c.billing_state||"" }));
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows1), "Regions");
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows2.length?rows2:[{ Customer:"No customer changes FSE" }]), "FSE changes");
@@ -59095,8 +59115,8 @@ function OverdueCallsReport(){
       .map(a=>{
         const co = coByName.get(a.company_name);
         const daysOverdue = Math.floor((Date.now()-new Date(a.next_followup_date).getTime())/86400000);
-        const regTabs = co && REG.tabs.length ? regAnyTabsFor(co.billing_country, co.billing_state).map(t=>t.tab_name) : [];
-        return { ...a, owner:co?co.owner_employee_name:"", zone:co?co.zone:"", daysOverdue, regTabs, regOwners: co && regRegionsOn() ? regAddrPeople(co.billing_country, co.billing_state) : null };   // 185h
+        const regTabs = co && REG.tabs.length ? regAnyTabsFor(co.billing_country, regSt(co)).map(t=>t.tab_name) : [];
+        return { ...a, owner:co?co.owner_employee_name:"", zone:co?co.zone:"", daysOverdue, regTabs, regOwners: co && regRegionsOn() ? regAddrPeople(co.billing_country, regSt(co)) : null };   // 185h
       })
       .sort((a,b)=>b.daysOverdue-a.daysOverdue);
     setOwners(Array.from(new Set(out.map(r=>r.owner).filter(Boolean))).sort());
@@ -82797,7 +82817,7 @@ async function e2qRegisterLine(co, head, me){
   if(rfq!=="NA"){ const { data: dup } = await sb.from("register_line_tbl").select("id,quote_no,enquiry_no,enquiry_id").eq("company_id",co.id).limit(500);
     const hit = (dup||[]).find(r=>regNorm(r.enquiry_no)===regNorm(rfq)); if(hit){ if(hit.enquiry_id) return { err:"Enquiry No "+rfq+" is already registered as "+hit.quote_no+" and has its enquiry — open it from the Quote Register." }; return { quote_no:hit.quote_no, reused:true }; } }
   await regLoad(true);
-  const tabs = regTabsFor(country, state, false); const t = tabs[0];
+  const tabs = regTabsFor(country, regSt(co), false); const t = tabs[0];   // 2026-12-21T10:00:00Z served-by zone
   if(!t) return { err:"No open Quote Register tab takes customers from "+[state,country].filter(Boolean).join(", ")+". Ask a Super Admin (Setup → CRM → Register Tabs)." };
   if(!t.prefix) return { err:"The register tab "+regTabLabel(t.tab_name)+" has no prefix — ask a Super Admin." };
   const yy = toISODate(new Date()).slice(2,4), px = regNorm(t.prefix), pxs = regHPair(px).filter(Boolean);
