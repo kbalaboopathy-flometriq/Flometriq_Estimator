@@ -82,7 +82,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-22T13:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-23T01:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -22358,7 +22358,13 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       // is one), so the "Computed:" line matches the PDF exactly.
       const ctCcy = (quoteHeaderRow?.currency||"INR");
       const ctFx  = Number(quoteHeaderRow?.conversion_rate)||1;
-      setCtBasicPrice((estRows||[]).reduce((s,est)=>s+slNoBaseSalesDisplay(est, lineRows, ctCcy, ctFx),0));
+      // 2026-12-23T01:30:00Z: the basic price as printed on the quote (built-in testing / Sl No extras included, offer rounding)
+      let ctB = 0; try{ for(const est of (estRows||[])){ const q = Number(est.order_qty)||1; const po = poUnitPriceIn(est, ctCcy);
+          if(po!==null){ ctB += po*q; continue; }
+          const p = await computeSlNoPricing(quoteExportRef, est.item_sl_no, q); const inrT = Number(p.total)||0; const disp = String(ctCcy).toUpperCase()==="INR" ? inrT : (ctFx>0 ? inrT/ctFx : 0);
+          ctB += priceUnitTotal(disp, q, false, ctCcy).total; } }
+      catch(e){ ctB = (estRows||[]).reduce((s,est)=>s+slNoBaseSalesDisplay(est, lineRows, ctCcy, ctFx),0); }
+      setCtBasicPrice(ctB);
     } catch(e){ console.error("Load commercial terms failed",e); setCtData({reference_number:quoteExportRef,jurisdiction:CT_DEFAULTS.jurisdiction,force_majeure:CT_DEFAULTS.force_majeure,order_cancellation_charges:CT_DEFAULTS.order_cancellation_charges}); }
     finally { setCtLoading(false); }
   };
@@ -24969,7 +24975,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       // branch already assumed it was.
       // 19 Sep — summed in the printed currency, Sl No by Sl No, so a
       // PO-priced Sl No contributes the PO figure itself.
-      const pfBasicPriceTotal = estimatesRows.reduce((s,est)=>s+slNoBaseSalesDisplay(est, linesRows, quoteCurrency, quoteFx),0);
+      // 2026-12-23T01:30:00Z: pfBasicPriceTotal / pfComputedAmount / pfDisplay moved below grandTotalPrinted — P&F % is on the BASIC PRICE AS PRINTED
       // An Order Acceptance priced from the PO prints its money exactly. An offer
       // keeps the round-to-5 on every figure, unchanged.
       // 25 Sep 2026 — a Sl No priced entirely by hand (Direct Price lines)
@@ -24990,15 +24996,6 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       // converted here, which is what made "which currency do I type in"
       // impossible to answer on screen. Percentage is unaffected: a percentage
       // of a total that is already in the display currency.
-      const pfComputedAmount = terms.packing_forwarding_basis==="Flat"
-        ? (Number(terms.packing_forwarding_value)||0)
-        : pfBasicPriceTotal*(Number(terms.packing_forwarding_value)||0)/100;
-      const pfNotes = String(terms.packing_forwarding_notes||"").trim();
-      const pfNoteAdd = pfNotes && !/^\s*[\d.]+\s*%?\s*$/.test(pfNotes) ? " — "+pfNotes : "";   // 185b: notes print with the value (not when they only repeat the number)
-      const pfDisplay = !terms.packing_forwarding_basis ? (terms.packing_forwarding||"—") // pre-24-Aug quotes with only the old free-text value
-        : terms.packing_forwarding_basis==="Flat" ? money(pfComputedAmount)+" (Lumpsum)"+pfNoteAdd
-        : !(Number(terms.packing_forwarding_value)||0) ? (pfNotes || "Included")
-        : (Number(terms.packing_forwarding_value)||0)+"% ("+money(pfComputedAmount)+")"+pfNoteAdd;
       // Global testing redistribution: each test's combined total (across
       // all items it was applied to — always "all items" per the confirmed
       // design) is reallocated proportional to each item's own (price×qty)
@@ -25088,6 +25085,20 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
           + (testingMode==="separate" ? ((slTestingAll||[]).reduce((s,l)=>s+moneyVal(toDisp(l.price)),0) + (globalTestingAll||[]).reduce((s,l)=>s+moneyVal(toDisp(l.rate)),0)) : 0);
         return exactPricing ? r2(slNoSum + extrasDisp) : slNoSum + extrasDisp;
       })();
+      // 2026-12-23T01:30:00Z (Deepak's 6 offers): P&F % is taken on the BASIC PRICE AS PRINTED — the Sl No amounts on the page,
+      // testing / extras built into a Sl No price included (pro-rata testing, Sl No extra price), after the offer rounding.
+      // It used to take the bare costing value, so a quote with built-in testing printed P&F short (John Crane ₹4,660 for ₹5,984).
+      // Testing / options printed on their own lines, freight and GST are not basic — no P&F on them (unchanged).
+      const pfBasicPriceTotal = estimatesRows.reduce((acc,est)=> acc + priceUnitTotal(slNoFoldedTotalDisp(est), est.order_qty||1, poUnitPriceIn(est, quoteCurrency)!==null, quoteCurrency).total, 0);
+      const pfComputedAmount = terms.packing_forwarding_basis==="Flat"
+        ? (Number(terms.packing_forwarding_value)||0)
+        : pfBasicPriceTotal*(Number(terms.packing_forwarding_value)||0)/100;
+      const pfNotes = String(terms.packing_forwarding_notes||"").trim();
+      const pfNoteAdd = pfNotes && !/^\s*[\d.]+\s*%?\s*$/.test(pfNotes) ? " — "+pfNotes : "";   // 185b: notes print with the value (not when they only repeat the number)
+      const pfDisplay = !terms.packing_forwarding_basis ? (terms.packing_forwarding||"—") // pre-24-Aug quotes with only the old free-text value
+        : terms.packing_forwarding_basis==="Flat" ? money(pfComputedAmount)+" (Lumpsum)"+pfNoteAdd
+        : !(Number(terms.packing_forwarding_value)||0) ? (pfNotes || "Included")
+        : (Number(terms.packing_forwarding_value)||0)+"% ("+money(pfComputedAmount)+")"+pfNoteAdd;
       if(!(auto && auto.noSave)) qvSavePrinted(quoteExportRef, grandTotalPrinted, quoteCurrency, user);   // 2026-12-02T05:00:00Z: not from Preview Quote   // 2026-11-26T03:30:00Z: the printed Gross Amount is the quote's value everywhere
 
       // 30 Sep (104) — Annexure II "with extras and taxes" (proforma style).
@@ -41554,6 +41565,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"23 Dec 2026", summary:"Built on 2026-12-23T01:30:00Z, on top of 2026-12-22T13:00:00Z. No SQL. P&F ON THE BASIC PRICE AS PRINTED (Deepak's 6 offers): a percentage P&F on a quote / OA is now taken on the Sl No amounts exactly as printed — testing or extras built into a Sl No price included, after the offer rounding. It used to take the bare costing value, so offers with built-in testing printed P&F short (John Crane ₹4,660 instead of ₹5,984). Testing / options printed on their own lines, freight and GST still get no P&F; GST is charged on basic + testing + P&F + freight as before. The Commercial Terms \"Computed:\" line shows the same figure. PIs and invoices already took P&F on the full Sl No price — unchanged." },
   { date:"22 Dec 2026", summary:"Built on 2026-12-22T13:00:00Z, on top of 2026-12-22T12:00:00Z. No SQL. PI ADVANCE INCLUDES THE CHARGES: an advance / milestone PI now asks its % of the basic value PLUS the charges (P&F, freight, insurance), before GST — it used to take the basic value only, so freight was left out (260210: 10% now 35,000.00 instead of 33,844.20). The balance (final PI) still asks the total less what was received, so nothing is asked twice. PAYMENT TERM CHECK: if the Payment term printed on the PI says different %s from the contract's milestones (260210: printed 30%, milestones 10% + 90%), the PI shows a red warning and cannot be issued until the Payment term box or the milestones are corrected. PIs already issued are not changed." },
   { date:"22 Dec 2026", summary:"Built on 2026-12-22T12:00:00Z, on top of 2026-12-22T07:00:00Z. NEEDS SQL (both companies): structure_key_docs_review_2026-12-22.sql (after structure_kor_meetings_2026-12-22.sql). 📄 KEY DOCUMENTS REVIEW (Document Control › 📄 Key documents review): the Key orders review for documents only — one row per document; tabs Initial submissions pending · Commented — pending (chips Code 2, Code 2 – production hold, Code 3, Submit for info) · 3.2 / 3.1 · Overdue (our due date passed, or with the client more than 3 days) · ✉ Chase letters (draft the contract's chase letter, open it in Chase Letters to send) · Key submissions (picked by a Super Admin). Filters by customer, contract and document type; Sort by due date (oldest / latest first) or code status (worst / best first). Open shows all the contract's documents with the same review form (checklist lines → 📄 Key documents list on each person's board, edits, voice, ✨ Turn into checklist), meetings with Google Meet, synopsis and minutes PDF filed in the Drive › Document Review › year › month › date › time. 👥 TASK MANAGER now lives inside the review pop-up on both screens (no longer a tab). 🎨 Colour scheme picker on both screens (remembered on this computer). Google Meet room link kept with ?pli=1 on both screens. ★ Key orders / 📄 Key documents cards show only in their own list on the board (not twice)." },
   { date:"22 Dec 2026", summary:"Built on 2026-12-22T07:00:00Z, on top of 2026-12-22T05:00:00Z. NEEDS SQL (both companies): structure_kor_meetings_2026-12-22.sql; optional server program meet-attendance (who joined the Google Meet room). ★ KEY ORDERS REVIEW: Customer and Contract filter on top (all tabs, tab counts, Review history, Excel and PDF). CHECKLIST in every review — lines of Who (people A–Z with their post), What to do and Due date, all three mandatory once a line is started; each person gets ONE card per review in a new ★ Key orders list on their board (and My Day) with their lines as a checklist; ticking a line there, or ✓ Close card, shows ✓ done in the review at once; late lines show red ⚠. EDITS: the maker edits a review the same day only; Super Admins and the VP Projects post edit any review, any day; every edit keeps the before and after, Super Admins see ✎ edited and its history; an edit updates the people's cards. VOICE: words appear live while you speak, it keeps listening through pauses until ■ Stop, English (India) / Tamil / Tamil + English; ✨ Turn into checklist reads the notes (\"Keerthi place PO for pipe by 24th\") and makes the lines, the date and a suggested decision — the app does it, nothing leaves the app. MEETINGS: 🎥 Open Google Meet (the room link, ⚙ for Super Admins); ▶ Start meeting saves the start time and reviews saved until ■ End meeting belong to it; closing the screen or the tab ends it at that moment (a red bar asks to complete the minutes); several a day; at the end who was present comes from the Google Meet room with join / leave times (or ticked by hand; people in the room added), start and end times, and a synopsis the app compiles from what was typed; 📄 Meeting minutes opens the PDF in the preview; the PDF is filed in the Drive › Meeting Review › year › month › date › start time. 👥 TASK MANAGER tab: every ★ Key orders card by person — Employee filter, Open / Late / Done, Open card, Board." },
