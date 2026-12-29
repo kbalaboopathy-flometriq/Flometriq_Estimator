@@ -82,7 +82,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-29T02:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-29T07:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -1728,7 +1728,7 @@ const MASTER_TABLES = [
   { key: "subassembly_tbl", label: "Sub-assemblies", columns: ["item","component","sub_assembly"], addLabel:"New sub-assembly", cascade:[{col:"item",from:"item_tbl",field:"item"},{col:"component",from:"component_item_tbl",field:"component",filterBy:"item"}], freeText:["sub_assembly"], groupBy:["item","component"], editAllEnabled:true, exportEnabled:true },
   { key: "materials_shape", label: "Material shapes", columns: ["shape","family","stock_unit","cut_by_size","grade_needed"], addLabel:"New shape", freeText:["shape","stock_unit"], constOptions:{family:["Flat","Long","Counted","Own unit","Not a stock item"]}, boolCols:["cut_by_size","grade_needed"], nullableCols:["family","stock_unit"], editAllEnabled:true },   // 351: family · stock unit · cut by size (L × B, offcuts)
   { key: "approval_tbl", label: "Approvals", columns: ["name","active"], addLabel:"New approval", freeText:["name"], boolCols:["active"], editAllEnabled:true },   // 351: ADNOC, EIL… ticked on vendors, needed by end users
-  { key: "material_spec", label: "Material specs", columns: ["material_spec","material_shape"], addLabel:"New material spec", cascade:[{col:"material_shape",from:"materials_shape",field:"shape"}], freeText:["material_spec"], exportEnabled:true },
+  { key: "material_spec", label: "Material specs", columns: ["material_spec","material_shape","wire_dia_mm"], addLabel:"New material spec", cascade:[{col:"material_shape",from:"materials_shape",field:"shape"}], freeText:["material_spec","wire_dia_mm"], nullableCols:["wire_dia_mm"], noSearch:["wire_dia_mm"], exportEnabled:true },
   { key: "grade_tbl", label: "Grades", columns: ["material_grade","material_shape","density"], addLabel:"New grade", cascade:[{col:"material_shape",from:"materials_shape",field:"shape"}], freeText:["material_grade","density"], nullableCols:["density"], noSearch:["density"], groupBy:["material_shape"], editAllEnabled:true, exportEnabled:true },   // 2026-12-09T09:00:00Z: density (g/cm³) — the one source for every weight; blank for rubber, PTFE, plastics
   // 256 — Davit arm masters (seeded by Davit_Arm_Masters_2026-10-25.sql; validated by engineering)
   { key: "davit_cover_weight_tbl", label: "Davit: Cover Weights", columns: ["standard","rating","nb","od_mm","thickness_mm","weight_kg","validated","source"], addLabel:"New cover", freeText:["standard","rating","nb","od_mm","thickness_mm","weight_kg","validated","source"], exportEnabled:true },
@@ -2578,7 +2578,17 @@ function colLabel(c) { return c.replace(/_/g," ").replace(/\b\w/g,m=>m.toUpperCa
 // and a personal mail id — both optional
 const EMP_MAIL_LBL = { email:"Company mail id", personal_email:"Personal mail id" };
 const EMP_MAIL_SQL = "structure_employee_mail_2026-12-23.sql";
-const empColLabel = (tk, c)=> tk==="employee_tbl" && EMP_MAIL_LBL[c] ? EMP_MAIL_LBL[c] : colLabel(c);
+// 2026-12-29T07:30:00Z: the wire diameter the mill really gives for a mesh spec (one place: the spec master); blank = the SWG figure
+const SPEC_WIRE_SQL = "structure_mesh_wire_2026-12-29.sql";
+const specWireMissing = (e)=> /wire_dia_mm/i.test(String((e&&e.message)||e||""));
+function specWireErr(p){ const t = String(p.wire_dia_mm==null?"":p.wire_dia_mm).trim(); if(!t){ p.wire_dia_mm = null; return ""; }
+  const w = Number(t); if(!(w>0)) return "the mill's wire diameter must be a number in mm, for example 0.063. Leave it empty if the mill's figure is not known: the app then uses the SWG size.";
+  if(p.material_shape!=="Mesh") return "the wire diameter is only for the shape Mesh. Leave it empty for "+(p.material_shape||"this shape")+".";
+  const q = pdParse("Mesh", p.material_spec); if(q.mesh && w>=25.4/q.mesh) return "a wire of "+w+" mm does not fit in "+q.mesh+" mesh (one opening and one wire together are "+(25.4/q.mesh).toFixed(3)+" mm). Check the figure: it is in mm.";
+  if(q.swgMm && Math.abs(w/q.swgMm-1)>0.25) return "the wire in this spec is "+q.swgMm+" mm by its SWG size, but "+w+" mm was typed. That is another wire. Check the figure, or make another spec for it.";
+  p.wire_dia_mm = w; return ""; }
+const specWireTold = ()=> "the Mill's wire diameter field is not switched on yet. Ask a Super Admin ("+(typeof saNamesTxt==="function"?saNamesTxt():"")+") to run "+SPEC_WIRE_SQL+", or leave the wire diameter empty.";
+const empColLabel = (tk, c)=> tk==="material_spec" && c==="wire_dia_mm" ? "Mill's wire diameter, mm (Mesh only)" : tk==="employee_tbl" && EMP_MAIL_LBL[c] ? EMP_MAIL_LBL[c] : colLabel(c);
 function empMailErr(p){ const ok = (v)=> !String(v||"").trim() || /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(String(v).trim());
   if(!ok(p.email)) return "Company mail id “"+p.email+"” is not a mail id — check it (e.g. name@"+(typeof IS_LEVAFLOW_SITE!=="undefined" && IS_LEVAFLOW_SITE ? "levaflow.net" : "flometriq.com")+"), or leave it empty.";
   if(!ok(p.personal_email)) return "Personal mail id “"+p.personal_email+"” is not a mail id — check it, or leave it empty.";
@@ -8852,7 +8862,9 @@ function MasterEditorInner({ tableKey, user }) {
         if(!confirm("Mark "+was.employee_name+" as "+(payload.status||"inactive")+"?\n\nThis takes away everything at once:\n• the login is switched off and they are signed out on every device\n• every post, approver role, module right and board grant is removed\n\nNext, Hand Over Work opens so their open cards, documents and customers go to someone, and the app asks who gets their mailbox.\n\nOK = go ahead · Cancel = keep them active")) return;
         empOff = was.employee_name; } }
     if(tableKey==="employee_tbl"){ const me = empMailErr(payload); if(me){ alert("Not saved — "+me); return; } }   // 2026-12-23T07:30:00Z
+    if(tableKey==="material_spec"){ const we = specWireErr(payload); if(we){ alert("Not saved: "+we); return; } }
     let { error:err } = await sb.from(tableKey).update(payload).eq("id",editingId);
+    if(err && tableKey==="material_spec" && specWireMissing(err)){ if(payload.wire_dia_mm!=null){ alert("Not saved: "+specWireTold()); return; } delete payload.wire_dia_mm; ({ error:err } = await sb.from(tableKey).update(payload).eq("id",editingId)); }
     if(err && tableKey==="employee_tbl" && empMailColMissing(err) && !String(payload.personal_email||"").trim()){ delete payload.personal_email; ({ error:err } = await sb.from(tableKey).update(payload).eq("id",editingId)); }   // the column is not there yet: an empty one is no reason to stop
     if(err && tableKey==="employee_tbl" && empMailColMissing(err)){ alert("Not saved — the Personal mail id field is not switched on yet. Ask a Super Admin ("+(typeof saNamesTxt==="function"?saNamesTxt():"")+") to run "+EMP_MAIL_SQL+"."); return; }
     if(err) { alert("Save failed: "+err.message); return; }
@@ -8971,7 +8983,9 @@ function MasterEditorInner({ tableKey, user }) {
     if(tableKey==="bom"){ const e3 = await bomMasterErr([payload]); if(e3){ alert(e3); return; } }   // 2026-12-01T03:00:00Z
     if(tableKey==="item_tbl"){ const same = await itemSameAs(payload.item); if(same){ alert("“"+String(payload.item||"").trim()+"” is already in the Item master as “"+same+"”. Nothing was added — use “"+same+"”."); return; } }   // 2026-12-15T02:00:00Z HYDROCYCLONE
     if(tableKey==="employee_tbl"){ const me = empMailErr(payload); if(me){ alert("Not added — "+me); return; } if(!String(payload.personal_email||"").trim()) delete payload.personal_email; }   // 2026-12-23T07:30:00Z
+    if(tableKey==="material_spec"){ const we = specWireErr(payload); if(we){ alert("Not added: "+we); return; } }
     let { data, error:err } = await sb.from(tableKey).insert(payload).select().single();
+    if(err && tableKey==="material_spec" && specWireMissing(err)){ if(payload.wire_dia_mm!=null){ alert("Not added: "+specWireTold()); return; } delete payload.wire_dia_mm; ({ data, error:err } = await sb.from(tableKey).insert(payload).select().single()); }
     if(err && tableKey==="employee_tbl" && empMailColMissing(err)){ alert("Not added — the Personal mail id field is not switched on yet. Ask a Super Admin ("+(typeof saNamesTxt==="function"?saNamesTxt():"")+") to run "+EMP_MAIL_SQL+", or leave Personal mail id empty."); return; }
     if(err && payload.rate_basis && /rate_basis/.test(err.message||"")){ delete payload.rate_basis; ({ data, error:err } = await sb.from(tableKey).insert(payload).select().single());   // 2026-12-22T04:00:00Z: column not there yet
       if(!err) appMsgBox("Saved — but without the 📈 market rate badge: a Super Admin runs "+AUTO_SQL+" first."); }
@@ -39216,7 +39230,7 @@ const MANUAL_SECTIONS = [
       {"key": "doc_link_check", "title": "Document links: the app checks them when you save", "tag": "Document Control", "blocks": [{"type": "p", "text": "When you save a document entry, the app looks up its Drive link. The link it keeps goes to the file itself, so it still opens after the file or the folder is renamed."}, {"type": "bullets", "items": ["The link opens a folder: a list of the files comes up. Click the file people must open and press Use this file.", "Nothing opens at the link: the entry is not saved. Open the file in the Drive, copy its link again and paste it.", "The file is in the folder of another contract or another document: the app shows where it is. Go back and pick the right file, or press It is right, keep it when one file covers both.", "The file is already in the Drive: in the Documents box press Already in the Drive: pick it. No second copy is made.", "To correct an old entry: open the contract's Documents, press Edit on the entry, press Change beside the link, pick the right file and give the reason. The old link stays in the history.", "If the Drive cannot be reached, the entry is saved with the link you gave."]}]},
       {"key": "approvals_all", "title": "Approvals: every kind in one page", "tag": "Tasks", "blocks": [{"type": "p", "text": "Press the Approvals tile. Everything that waits for your decision is there, longest waiting first in each kind."}, {"type": "bullets", "items": ["Leave, permission, on duty and other short requests: press Approve, or Reject and write the reason. The person who asked sees the reason.", "Bigger ones, such as a Purchase BOM, payroll or an expense claim: press Open and approve. They are decided on their own screen.", "Super Admins also see Waiting for others: who holds each request and for how many days. A WhatsApp note can be sent from there.", "Your own request is never in your own list. It goes to the next person who may approve it.", "Requests for codes are under the Codes tile.", "If something could not be read, the page says so. Press Refresh."]}]},
       {"key": "back_forward", "title": "Back and Forward", "tag": "Getting started", "blocks": [{"type": "p", "text": "Back opens the exact page you came from. Forward takes you ahead again."}, {"type": "bullets", "items": ["Back brings back the record you had open, its tab, your search and filters, and the place on the page.", "Forward is beside Back. It works till you open something new.", "The arrows of the browser and the Back key of the phone do the same.", "If you typed something and have not saved it, the app asks before it leaves the page.", "Home always opens the tiles."]}]},
-      {"key": "calc_ask_all", "title": "Calculations: nothing is filled in for you", "tag": "Design", "blocks": [{"type": "p", "text": "Every calculation asks you each choice. The result comes only when all are answered. You can save an unfinished page and come back."}, {"type": "bullets", "items": ["A field with a red star is open. Press What does this mean? to read what it is, where to find it and what it changes.", "Where we have a company standard, a button offers it. Press it if it applies.", "When the page is linked to an OA or a quote, the model, mesh, perforated sheet, flow, density, viscosity, pressures and ratio come from there and are locked. Read them once and press I have checked them: confirm.", "If a value on the OA is wrong, correct the OA first and press Refresh. If two of our papers differ, the app shows both: pick the right one and write the reason.", "Pressure drop: pick LRM or LOS as the client's specification says. If it says nothing, our standard is LRM. The method is printed in a note at the bottom of the report.", "After you send the PDF, press Mark as sent to client. A checked or sent calculation opens to look at only. A change makes the next revision and asks the reason.", "The PDF has two copies. Client's copy goes out. Our copy shows the full source and the meaning of each value."]}]},
+      {"key": "calc_ask_all", "title": "Calculations: nothing is filled in for you", "tag": "Design", "blocks": [{"type": "p", "text": "Every calculation asks you each choice. The result comes only when all are answered. You can save an unfinished page and come back."}, {"type": "bullets", "items": ["A field with a red star is open. Press What does this mean? to read what it is, where to find it and what it changes.", "Where we have a company standard, a button offers it. Press it if it applies.", "When the page is linked to an OA or a quote, the model, mesh, perforated sheet, flow, density, viscosity, pressures and ratio come from there and are locked. Read them once and press I have checked them: confirm.", "If a value on the OA is wrong, correct the OA first and press Refresh. If two of our papers differ, the app shows both: pick the right one and write the reason.", "Pressure drop: pick the method the client's specification names (LRM or LOS). If it names none, our standard is the tighter layer: the flow must pass every layer, so the layer with the lowest open area decides. The method is printed in a note at the bottom of the report.", "Pressure drop has two limits: one for the clean strainer and one for the clogged strainer. Fill in both.", "Mesh: when the mill gives the real wire diameter, a person who can edit the masters fills it in Setup, Material specs, Mill's wire diameter. The app then uses it in place of the SWG size.", "A pressure drop made before 29/12/2026 keeps its figures. Press Edit and Use the present rules (or make the next revision) to work it out again.", "After you send the PDF, press Mark as sent to client. A checked or sent calculation opens to look at only. A change makes the next revision and asks the reason.", "The PDF has two copies. Client's copy goes out. Our copy shows the full source and the meaning of each value."]}]},
       {"key": "leave_approve", "title": "Approve leave and other requests", "tag": "HR & Admin", "blocks": [{"type": "p", "text": "Leave, on duty, permission, work from home, tour and claim requests come to the head of the applicant's department. If nobody else holds that post, they come to the Super Admins."}, {"type": "bullets", "items": ["Open Approvals. Every request waiting for you is there, and it is counted on the tile. HR & Payroll › Approvals shows the same requests with the full details.", "Press Approve, or write a note and press Reject. A reason is needed to reject.", "A message says whose request it was and for which date. The employee is told by the bell.", "You never see your own request to approve. It goes to another holder of the post, or to the Super Admins.", "Super Admins can tick the box in HR & Payroll › Approvals to see what waits for others and approve on their behalf."]}]},
       {"key": "pi_combined", "title": "Proforma for two milestones together, and GST paid separately", "tag": "Accounts", "blocks": [{"type": "p", "text": "Use this when an earlier milestone was never claimed and the final payment is due now."}, {"type": "bullets", "items": ["Open the proforma draft. Under This PI is for, tick only the final payment (balance). Do not tick the earlier milestone: the app adds it by itself and shows it in the yellow box.", "If the payment term says GST is paid separately, answer GST on this PI: paid separately on the tax invoice, or ask it with this PI.", "Check the balance and the PDF, then press Issue. The earlier milestone is closed into this PI, so nobody can ask the customer twice.", "If the PI is cancelled later, the milestone opens again."]}]},
       {"key": "mail_files_missing", "title": "A file in a mail is not here yet", "tag": "Email", "blocks": [{"type": "p", "text": "When many mails come together, Google makes the app wait and some files do not reach the Drive. The mail is safe."}, {"type": "bullets", "items": ["Open the mail and wait a little. Missing documents come by themselves, one after another.", "If a file says Not here yet, press it. If it says Google is busy, press again in a minute.", "A file over 25 MB is opened in Gmail.", "Super Admins: Email › Mailboxes › Files that did not reach the Drive brings all missing documents of the last 30 days."]}]},
@@ -39804,7 +39818,7 @@ const MANUAL_TA = {
 "doc_link_check": {"title": "Document links: save செய்யும்போது app சரிபார்க்கும்", "tag": "Document Control", "blocks": [{"type": "p", "text": "Document entry-ஐ save செய்யும்போது app அதன் Drive link-ஐச் சரிபார்க்கும். File அல்லது folder பெயர் மாறினாலும் link அதே file-ஐத் திறக்கும்."}, {"type": "bullets", "items": ["Link ஒரு folder-ஐத் திறந்தால்: files பட்டியல் வரும். திறக்க வேண்டிய file-ஐ click செய்து Use this file அழுத்தவும்.", "Link-இல் எதுவும் திறக்கவில்லை என்றால்: entry save ஆகாது. Drive-இல் file-ஐத் திறந்து, link-ஐ மீண்டும் copy செய்து paste செய்யவும்.", "File வேறு contract அல்லது வேறு document folder-இல் இருந்தால்: அது எங்கே உள்ளது என்று app காட்டும். திரும்பிச் சென்று சரியான file-ஐத் தேர்ந்தெடுக்கவும்; ஒரே file இரண்டுக்கும் பொருந்தினால் It is right, keep it அழுத்தவும்.", "File ஏற்கனவே Drive-இல் இருந்தால்: Documents box-இல் Already in the Drive: pick it அழுத்தவும். இரண்டாவது copy உருவாகாது.", "பழைய entry-ஐத் திருத்த: contract-இன் Documents-ஐத் திறந்து, entry-இல் Edit, link அருகில் Change அழுத்தி, சரியான file-ஐத் தேர்ந்து காரணம் கொடுக்கவும். பழைய link history-இல் இருக்கும்.", "Drive கிடைக்கவில்லை என்றால், நீங்கள் கொடுத்த link-உடன் entry save ஆகும்."]}], "en_sig": "5174011f"},
 "approvals_all": {"title": "Approvals: எல்லா வகையும் ஒரே பக்கத்தில்", "tag": "Tasks", "blocks": [{"type": "p", "text": "Approvals tile-ஐ அழுத்தவும். உங்கள் முடிவுக்குக் காத்திருக்கும் எல்லாம் அங்கே இருக்கும்."}, {"type": "bullets", "items": ["Leave, permission, on duty போன்ற சிறிய requests: Approve அழுத்தவும்; அல்லது Reject அழுத்தி காரணம் எழுதவும். கேட்டவர் அந்தக் காரணத்தைப் பார்ப்பார்.", "Purchase BOM, payroll, expense claim போன்ற பெரியவை: Open and approve அழுத்தவும். அவற்றின் சொந்த screen-இல் முடிவு செய்யலாம்.", "Super Admins-க்கு Waiting for others-உம் தெரியும்: யாரிடம், எத்தனை நாட்களாக உள்ளது என்று. அங்கிருந்து WhatsApp note அனுப்பலாம்.", "உங்கள் சொந்த request உங்கள் list-இல் வராது. அதை approve செய்யக்கூடிய அடுத்த நபரிடம் செல்லும்.", "Code requests எல்லாம் Codes tile-இல் உள்ளன.", "ஏதாவது படிக்க முடியவில்லை என்றால் பக்கம் அதைச் சொல்லும். Refresh அழுத்தவும்."]}], "en_sig": "a985b1a4"},
 "back_forward": {"title": "Back மற்றும் Forward", "tag": "Getting started", "blocks": [{"type": "p", "text": "Back அழுத்தினால் நீங்கள் வந்த அதே பக்கம் திறக்கும். Forward மீண்டும் முன்னே கொண்டு செல்லும்."}, {"type": "bullets", "items": ["திறந்திருந்த record, அதன் tab, தேடல், filters, பக்கத்தில் இருந்த இடம் எல்லாம் அப்படியே திரும்ப வரும்.", "Forward, Back-இன் அருகில் உள்ளது. புதிதாக எதையாவது திறக்கும் வரை வேலை செய்யும்.", "Browser-இன் அம்புகளும் phone-இன் Back key-உம் இதையே செய்யும்.", "Save செய்யாத விவரம் இருந்தால், பக்கத்தை விட்டுச் செல்லும் முன் app கேட்கும்.", "Home எப்போதும் tiles-ஐத் திறக்கும்."]}], "en_sig": "46d934d"},
-"calc_ask_all": {"title": "Calculations: எதுவும் தானாக நிரப்பப்படாது", "tag": "Design", "blocks": [{"type": "p", "text": "ஒவ்வொரு calculation-உம் எல்லாத் தேர்வுகளையும் உங்களிடம் கேட்கும். எல்லாவற்றுக்கும் பதில் தந்த பிறகே result வரும். முடிக்காத பக்கத்தை Save செய்து பிறகு தொடரலாம்."}, {"type": "bullets", "items": ["சிவப்பு நட்சத்திரம் உள்ள field காலியாக உள்ளது. What does this mean? அழுத்தினால் அது என்ன, எங்கே கிடைக்கும், எதை மாற்றும் என்று தெரியும்.", "Company standard உள்ள இடத்தில் அதற்கான button இருக்கும். பொருந்தினால் அழுத்தவும்.", "OA அல்லது quote-உடன் இணைந்த பக்கத்தில் model, mesh, perforated sheet, flow, density, viscosity, pressure, ratio அங்கிருந்தே வரும், பூட்டப்பட்டிருக்கும். ஒருமுறை படித்து I have checked them: confirm அழுத்தவும்.", "OA-இல் தவறு இருந்தால் முதலில் OA-ஐத் திருத்தி Refresh அழுத்தவும். நம் இரண்டு ஆவணங்கள் வேறுபட்டால் app இரண்டையும் காட்டும்: சரியானதைத் தேர்ந்து காரணம் எழுதவும்.", "Pressure drop: client specification சொல்வது போல LRM அல்லது LOS தேர்ந்தெடுக்கவும். எதுவும் சொல்லவில்லை என்றால் நம் standard LRM. Method பற்றிய குறிப்பு report-இன் கீழே அச்சாகும்.", "PDF அனுப்பிய பிறகு Mark as sent to client அழுத்தவும். Checked அல்லது அனுப்பிய calculation பார்க்க மட்டுமே திறக்கும். மாற்றினால் அடுத்த revision உருவாகும், காரணம் கேட்கும்.", "PDF இரண்டு பிரதிகள்: Client's copy வெளியே செல்லும். Our copy முழு source மற்றும் அர்த்தம் காட்டும்."]}], "en_sig": "4f2dc7b3"},
+"calc_ask_all": {"title": "Calculations: எதுவும் தானாக நிரப்பப்படாது", "tag": "Design", "blocks": [{"type": "p", "text": "ஒவ்வொரு calculation-உம் எல்லாத் தேர்வுகளையும் உங்களிடம் கேட்கும். எல்லாவற்றுக்கும் பதில் தந்த பிறகே result வரும். முடிக்காத பக்கத்தை Save செய்து பிறகு தொடரலாம்."}, {"type": "bullets", "items": ["சிவப்பு நட்சத்திரம் உள்ள field காலியாக உள்ளது. What does this mean? அழுத்தினால் அது என்ன, எங்கே கிடைக்கும், எதை மாற்றும் என்று தெரியும்.", "Company standard உள்ள இடத்தில் அதற்கான button இருக்கும். பொருந்தினால் அழுத்தவும்.", "OA அல்லது quote-உடன் இணைந்த பக்கத்தில் model, mesh, perforated sheet, flow, density, viscosity, pressure, ratio அங்கிருந்தே வரும், பூட்டப்பட்டிருக்கும். ஒருமுறை படித்து I have checked them: confirm அழுத்தவும்.", "OA-இல் தவறு இருந்தால் முதலில் OA-ஐத் திருத்தி Refresh அழுத்தவும். நம் இரண்டு ஆவணங்கள் வேறுபட்டால் app இரண்டையும் காட்டும்: சரியானதைத் தேர்ந்து காரணம் எழுதவும்.", "Pressure drop: client specification சொல்லும் method-ஐ (LRM அல்லது LOS) தேர்ந்தெடுக்கவும். எதுவும் சொல்லவில்லை என்றால் நம் standard tighter layer: flow எல்லா layer வழியாகவும் செல்ல வேண்டும், எனவே குறைந்த open area உள்ள layer கணக்கில் வரும். Method பற்றிய குறிப்பு report-இன் கீழே அச்சாகும்.", "Pressure drop-க்கு இரண்டு வரம்புகள்: clean strainer-க்கு ஒன்று, clogged strainer-க்கு ஒன்று. இரண்டையும் நிரப்பவும்.", "Mesh: mill உண்மையான wire diameter கொடுத்தால், masters திருத்தும் உரிமை உள்ளவர் Setup, Material specs, Mill's wire diameter-இல் நிரப்ப வேண்டும். App SWG அளவுக்குப் பதிலாக அதைப் பயன்படுத்தும்.", "29/12/2026-க்கு முன் செய்த pressure drop அதே எண்களைக் காட்டும். மீண்டும் கணக்கிட Edit அழுத்தி Use the present rules அழுத்தவும் (அல்லது அடுத்த revision செய்யவும்).", "PDF அனுப்பிய பிறகு Mark as sent to client அழுத்தவும். Checked அல்லது அனுப்பிய calculation பார்க்க மட்டுமே திறக்கும். மாற்றினால் அடுத்த revision உருவாகும், காரணம் கேட்கும்.", "PDF இரண்டு பிரதிகள்: Client's copy வெளியே செல்லும். Our copy முழு source மற்றும் அர்த்தம் காட்டும்."]}], "en_sig": "25842760"},
 "leave_approve": {"title": "Leave மற்றும் பிற கோரிக்கைகளை Approve செய்தல்", "tag": "HR & Admin", "blocks": [{"type": "p", "text": "Leave, on duty, permission, work from home, tour, claim கோரிக்கைகள் விண்ணப்பித்தவரின் department head-க்கு வரும். அந்த post-ல் வேறு யாரும் இல்லை என்றால் Super Admins-க்கு வரும்."}, {"type": "bullets", "items": ["Approvals திறக்கவும். உங்களுக்காகக் காத்திருக்கும் எல்லா கோரிக்கைகளும் அங்கே இருக்கும், tile-இல் எண்ணிக்கையும் தெரியும். முழு விவரம் HR & Payroll › Approvals-இல்.", "Approve அழுத்தவும், அல்லது காரணம் எழுதி Reject அழுத்தவும். Reject செய்ய காரணம் கட்டாயம்.", "யாருடைய கோரிக்கை, எந்தத் தேதி என்று ஒரு செய்தி வரும். Employee-க்கு bell மூலம் தெரிவிக்கப்படும்.", "உங்கள் சொந்தக் கோரிக்கை உங்களுக்கு approve செய்ய வராது. அதே post-ல் உள்ள வேறொருவருக்கு அல்லது Super Admins-க்குச் செல்லும்.", "Super Admins HR & Payroll › Approvals-இல் உள்ள பெட்டியை tick செய்தால் மற்றவர்களுக்காகக் காத்திருப்பவற்றைப் பார்த்து அவர்கள் சார்பில் approve செய்யலாம்."]}], "en_sig": "b922adb1"},
 "pi_combined": {"title": "இரண்டு milestones-க்கு ஒரே Proforma, GST தனியாக", "tag": "Accounts", "blocks": [{"type": "p", "text": "முந்தைய milestone-க்கு PI போடாமல் final payment-ம் இப்போது கேட்க வேண்டும் என்றால் இதைப் பயன்படுத்தவும்."}, {"type": "bullets", "items": ["Proforma draft-ஐத் திறக்கவும். This PI is for என்பதன் கீழ் final payment (balance) மட்டும் tick செய்யவும். முந்தைய milestone-ஐ tick செய்ய வேண்டாம்: app தானே சேர்த்து மஞ்சள் பெட்டியில் காட்டும்.", "Payment term-இல் GST தனியாக என்று இருந்தால் GST on this PI கேள்விக்குப் பதில் தரவும்: tax invoice-இல் தனியாக, அல்லது இந்த PI-உடன்.", "Balance மற்றும் PDF சரிபார்த்து Issue அழுத்தவும். முந்தைய milestone இந்த PI-இல் மூடப்படும், வாடிக்கையாளரிடம் இருமுறை கேட்க முடியாது.", "PI cancel செய்தால் அந்த milestone மீண்டும் திறக்கும்."]}], "en_sig": "e82f409c"},
 "mail_files_missing": {"title": "Mail-இல் உள்ள file இன்னும் வரவில்லை", "tag": "Email", "blocks": [{"type": "p", "text": "பல mails ஒரே நேரத்தில் வரும்போது Google app-ஐக் காத்திருக்கச் சொல்லும், சில files Drive-க்கு வராது. Mail பாதுகாப்பாக உள்ளது."}, {"type": "bullets", "items": ["Mail-ஐத் திறந்து சிறிது காத்திருக்கவும். வராத documents ஒவ்வொன்றாகத் தானே வரும்.", "Not here yet என்று இருந்தால் அந்த file-ஐ அழுத்தவும். Google is busy என்றால் ஒரு நிமிடம் கழித்து மீண்டும் அழுத்தவும்.", "25 MB-க்கு மேல் உள்ள file-ஐ Gmail-இல் திறக்கவும்.", "Super Admins: Email › Mailboxes › Files that did not reach the Drive, கடந்த 30 நாட்களில் வராத எல்லா documents-ஐயும் கொண்டு வரும்."]}], "en_sig": "ad00009a"},
@@ -42701,6 +42715,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"29 Dec 2026", summary:"Built on 2026-12-29T07:30:00Z, on top of 2026-12-29T02:00:00Z. SQL: structure_mesh_wire_2026-12-29.sql. PRESSURE DROP: (1) New method Tighter layer (the layer with the lowest open area) is our standard when the specification names none; LRM and LOS stay for when it does. Free area follows the same standard. (2) Where Table E lists no factor the report says so. (3) Allowed pressure drop is asked separately for clean and clogged. (4) Table A, mesh lined, is interpolated; perforated plate and Table E stay on the column at or below. (5) The mill's wire diameter is kept in Material specs and used in place of the SWG size. (6) Calculations made before keep their figures until someone revises them; a draft of the earlier rules cannot be marked checked or sent." },
   { date:"29 Dec 2026", summary:"Built on 2026-12-28T14:00:00Z. SQL: structure_purchase_rules_2026-12-29.sql. VAULT: when the Drive asks the app to slow down, the night copy waits and tries again, looks whether the file already reached the Drive, and leaves a gap between files; a _check.txt note written by another person no longer stops the copy (record files are still never replaced)." },
   { date:"28 Dec 2026", summary:"Built on 2026-12-28T14:00:00Z, on top of 2026-12-28T13:00:00Z. PROFORMA: (1) When a balance PI also asks an earlier milestone, that milestone is closed into this PI, so no second PI can be made for it. If the PI is cancelled, it opens again. (2) GST on this PI: when the payment term says GST is paid separately, the app asks before issue whether GST is paid separately on the tax invoice or asked with this PI; the balance, the words and the PDF follow. (3) PDF of proforma and tax invoice: the totals start beside the terms even when the terms run to the next page, and a long note stays inside its box. MAIL FILES: a document that did not reach the Drive comes by itself when the mail is opened; any other missing file comes on a press; Super Admins can bring all missing documents of the last 30 days in Email › Mailboxes." },
   { date:"28 Dec 2026", summary:"Built on 2026-12-28T13:00:00Z, on top of 2026-12-28T12:00:00Z. No SQL. (1) LEAVE AND OTHER HR REQUESTS: HR › Approvals shows every request that waits for the person signed in, by the same rule as the main Approvals list: the post's holders, or the Super Admins when nobody else holds the post. No box to tick. Nobody sees the own request as something to approve. The tick box (approve on their behalf) no longer marks the screen Not saved. After Approve or Reject a message says who and which date. The leave type shows only on leave. Guide Me answers Where do I approve leave? (2) GST: a contract on Merchant export 0.1% or SEZ no longer gives 'no GST structure' on the proforma, tax invoice and service invoice." },
@@ -68689,7 +68704,7 @@ const CW_FA_BASIS = ["Most restrictive layer (lowest % open)","Least restrictive
 // ===== 2026-12-28T12:00:00Z CALCULATIONS: no default is ever filled in, every term is explained, values linked to the OA / quote are pulled and locked =====
 const CW_ASK = "— pick —", CW_NC = " (not confirmed)", CW_NR = " (reason needed)", CW_PK = "OA or quote (pick one)";
 const CW_RAT_P = "The ratio promised to the client", CW_RAT_C = "The ratio worked out by the app";
-const CW_WHY_SPEC = "The client's specification says it", CW_WHY_STD = "The specification says nothing: our standard is LRM", CW_WHY_TH = "The Technical Head decided it";
+const CW_WHY_SPEC = "The client's specification says it", CW_WHY_STD = "The specification says nothing: our standard is the tighter layer", CW_WHY_STD0 = "The specification says nothing: our standard is LRM", CW_WHY_TH = "The Technical Head decided it";
 // key (or calc.key): [one line, what it is, where to find it, what it changes]
 const CW_MEAN = {
   pd_item:["The type of strainer.","Basket, Y, T, temporary and so on.","The model on the OA or the quote.","With the series and size it picks the Cv."],
@@ -68723,13 +68738,14 @@ const CW_MEAN = {
   pd_l1:["The screen layer the flow meets first.","A strainer usually has a perforated sheet for strength and a wire mesh to catch fine dirt. 150 mesh means 150 openings in one inch. SWG is the wire thickness: a bigger number is a thinner wire.","Datasheet, Inner and Outer Filter Element.","Less opening gives more pressure drop."],
   pd_ln:["The next screen layer. Pick “No more layers” if there is none.","A second or third layer lies behind the first.","Datasheet, Inner and Outer Filter Element.","Every layer adds its own pressure drop."],
   pd_o:["How much of this layer is open, in %.","Area of all the holes ÷ area of the sheet.","The maker's data for this screen.","Less opening gives more pressure drop."],
-  pd_meth:["The screen has layers. This decides which opening is counted for the free straining area ratio.","LRM, least restrictive method: only the layer with the most opening is counted. LOS, line of sight: only what you can see straight through all layers, so the openings are multiplied.","The client's specification.","Only the clogged pressure drop. The clean pressure drop is the same in both."],
-  pd_why:["Who decided the method above?","If the client's specification says “line of sight” or “net open area through all layers”, it is LOS. If it says nothing, our standard is LRM.","The client's specification.","It is printed in the note on the method, at the bottom of the report."],
+  pd_meth:["The screen has layers. This decides which opening is counted for the free straining area ratio.","Tighter layer: the flow must pass every layer, so the layer with the lowest open area decides. LRM, least restrictive method: only the layer with the most opening is counted. LOS, line of sight: only what you can see straight through all layers, so the openings are multiplied.","The client's specification. If it names no method, our standard is the tighter layer.","Only the clogged pressure drop. The clean pressure drop is the same in all three."],
+  pd_why:["Who decided the method above?","If the client's specification says “line of sight” or “net open area through all layers”, it is LOS. If it says “least restrictive”, it is LRM. If it says nothing, our standard is the tighter layer.","The client's specification.","It is printed in the note on the method, at the bottom of the report."],
   pd_gross:["Screen area ÷ pipe area, before taking the % open.","10 means the whole screen, holes and metal together, is 10 times the pipe.","The basket drawing: screen area ÷ inlet pipe area.","It gives the free straining area ratio, and so the clogging factor."],
   pd_rat:["The free straining area ratio is the open area of the screen ÷ the area of the pipe. Two values can exist.","Promised: what our datasheet tells the client, for example 3 times. Worked out: what this strainer really has, from the screen and the method above. The real one is often higher.","Promised: datasheet, Free Straining Area Ratio.","Only the clogged pressure drop. The lower ratio gives the higher, safer figure."],
   pd_prom:["The ratio written on our datasheet.","3 means the holes together are 3 times the pipe area.","Datasheet, Free Straining Area Ratio.","A lower ratio gives a higher clogging factor."],
   pd_clog:["How much of the screen is blocked by dirt in the dirty case.","50 means half of the openings are blocked.","Datasheet, Max Dp at 50% Clogging. If it says nothing, ask the client.","More dirt gives more pressure drop."],
   pd_alw:["The most pressure drop allowed when the strainer is clean.","If our figure is above this, the strainer is too small or the screen is too fine.","Datasheet, Max Dp at Clean Condition.","It does not change the answer. It decides pass or fail."],
+  pd_alwd:["The most pressure drop allowed when the strainer is dirty, at the clogging % above.","It is a separate limit from the clean one, and always higher.","Datasheet, Max Dp at 50% Clogging. If it is not given, ask the client.","It does not change the answer. It decides pass or fail."],
   pd_vl:["The fastest speed allowed at the inlet.","Too fast wears the screen and makes noise.","The client's datasheet, or our standard.","It does not change the answer. It decides pass or fail."],
   Pop:["The pressure in the line in normal working.","When the flush valve opens, this pressure pushes the dirt out to open air.","Datasheet, Operating Pressure.","A higher pressure gives a higher backwash flow."],
   "bw.rho":["Weight of one cubic metre of the water.","Fresh water at 35 °C is 994 kg/m³, sea water about 1025.","Datasheet, Density.","A small effect on the backwash flow."],
@@ -68795,7 +68811,7 @@ const CW_MEAN = {
   fa_lf:["Allowance for the area the lining or seams cover.","1 means nothing is covered. 0.9 means 10% is covered.","The element drawing.","It reduces the open area."],
   fa_nl:["How many screens lie one over the other.","A perforated sheet and a mesh are 2 layers.","Datasheet, Inner and Outer Filter Element.","Each layer is asked below."],
   fa_basis:["The element has layers. This decides which opening is counted.","Most restrictive: the layer with the least opening. Least restrictive (LRM): the layer with the most opening. All layers in line (LOS): what you see straight through, so the openings are multiplied.","The client's specification.","It changes the free area ratio directly."],
-  fa_why:["Who decided the basis above?","If the client's specification says nothing, our standard is LRM.","The client's specification.","It is printed in the note on the method, at the bottom of the report."],
+  fa_why:["Who decided the basis above?","If the client's specification says nothing, our standard is the most restrictive (tighter) layer.","The client's specification.","It is printed in the note on the method, at the bottom of the report."],
   fa_t:["What this layer is made of.","Perforated sheet, wire mesh or wedge wire.","Datasheet, Inner and Outer Filter Element.","It is printed in the report."],
   fa_s:["The hole or opening size of this layer.","Hole diameter for a sheet; the gap between wires for a mesh.","Datasheet, Inner and Outer Filter Element.","The finest layer gives the filtration rating."],
   fa_o:["How much of this layer is open, in %.","Area of the holes ÷ area of the sheet.","The maker's data, or the app's figure from hole and pitch.","It gives the free area."],
@@ -68820,7 +68836,7 @@ const CW_SMEAN = {
 };
 const cwSMean = (def, s)=> CW_SMEAN[def.id+"."+s.k] || CW_SMEAN[s.k] || (/^o\d$/.test(s.k) ? "The part of this layer that is open." : /^c\d$/.test(s.k) ? "How much this layer adds, from Table A." : /^oc\d$/.test(s.k) ? "The app's own figure, to check the % open you typed." : "");
 const CW_TERMS = {
-  pd:[["Cv, Kv","Flow coefficient: how easily the strainer lets the flow through. Cv is in US gallons a minute at 1 psi, Kv in m³/h at 1 bar."],["LRM","Least restrictive method. The free straining area is taken on the layer with the highest open area."],["LOS","Line of sight. The free straining area is what is open straight through all layers."],["Free straining area ratio","Open area of the screen ÷ cross sectional area of the inlet pipe."],["Clogged","The given percentage of the screen openings is blocked by dirt."],["Mesh, SWG","Openings per inch of the wire mesh, and the gauge of its wire."]],
+  pd:[["Cv, Kv","Flow coefficient: how easily the strainer lets the flow through. Cv is in US gallons a minute at 1 psi, Kv in m³/h at 1 bar."],["LRM","Least restrictive method. The free straining area is taken on the layer with the highest open area."],["LOS","Line of sight. The free straining area is what is open straight through all layers."],["Tighter layer","The flow must pass every layer, so the layer with the lowest open area decides the free straining area."],["Free straining area ratio","Open area of the screen ÷ cross sectional area of the inlet pipe."],["Clogged","The given percentage of the screen openings is blocked by dirt."],["Mesh, SWG","Openings per inch of the wire mesh, and the gauge of its wire."]],
   fa:[["Free / open area ratio","Open area of the screen ÷ cross sectional area of the inlet pipe."],["LRM","Least restrictive method: the layer with the highest open area is taken."],["LOS","Line of sight: the open areas of all layers are multiplied."],["Filtration rating","The smallest opening in the element."]],
   bw:[["Backwash","A short reverse flush that cleans the element."],["K","Loss coefficient of the flush path."]],
   burst:[["Bursting pressure","The pressure difference across the element at which it breaks."],["Ligament efficiency","The part of the perforated sheet that is metal between two holes."]],
@@ -68833,11 +68849,11 @@ const CW_NOTE = {
   bw:()=>"Backwash flow by the orifice formula v = √(2·ΔP ÷ (ρ·K)), flushing to atmosphere.", burst:()=>"Bursting pressure by the thin cylinder formula, with the ligament efficiency of the perforated sheet.",
   sep:()=>"Mesh opening from the mesh count and the wire diameter. Open area of the perforated sheet for a 60° staggered pattern.", je:()=>"ASME Section VIII Division 1: UW-12, UG-27, UG-32 and UG-36.", mdmt:()=>"ASME Section VIII Division 1: UCS-66 Curve A and UG-20(f).", pfht:()=>"ASME Section VIII Division 1: UCS-79(d) and UCS-56, P-No. 1.", vol:()=>"Volumes by geometry; 2:1 ellipsoidal dish end.",
   pd:(I,R)=>{ const lrm = I.pd_meth===PD_LRM; const p = (v)=> cwNum(v,2);
-    return "Free straining area by the "+(lrm ? "least restrictive method (LRM): the layer with the highest open area is taken" : "line of sight method (LOS): the open areas of all layers are multiplied")+", "+p(R.eff)+" %. "+
-      (I.pd_why===CW_WHY_SPEC ? "Method as per the specification. " : I.pd_why===CW_WHY_STD ? "The specification does not state a method; the least restrictive method is followed. " : "")+
+    return "Free straining area by the "+(I.pd_meth===PD_TGT ? "tighter layer: the flow must pass every layer, so the layer with the lowest open area is taken" : lrm ? "least restrictive method (LRM): the layer with the highest open area is taken" : "line of sight method (LOS): the open areas of all layers are multiplied")+", "+p(R.eff)+" %. "+
+      (I.pd_why===CW_WHY_SPEC ? "Method as per the specification. " : I.pd_why===CW_WHY_STD ? "The specification does not state a method; our standard, the tighter layer, is followed. " : I.pd_why===CW_WHY_STD0 ? "The specification does not state a method; the least restrictive method is followed. " : "")+
       "Clogging factor read for a free straining area ratio of "+p(R.Ru)+" : 1"+(I.pd_rat===CW_RAT_P ? ", as stated in the datasheet." : ", as calculated.")+" The method affects only the clogged pressure drop."; },
   fa:(I,R)=> (I.fa_basis===CW_FA_BASIS[1] ? "Least restrictive method (LRM): the layer with the highest open area is taken" : I.fa_basis===CW_FA_BASIS[2] ? "Line of sight method (LOS): the open areas of all layers are multiplied" : "Most restrictive layer: the layer with the lowest open area is taken")+", "+cwNum(R.og,2)+" %."+
-      (I.fa_why===CW_WHY_SPEC ? " Method as per the specification." : I.fa_why===CW_WHY_STD ? " The specification does not state a method; the least restrictive method is followed." : ""),
+      (I.fa_why===CW_WHY_SPEC ? " Method as per the specification." : I.fa_why===CW_WHY_STD ? " The specification does not state a method; our standard, the tighter layer, is followed." : I.fa_why===CW_WHY_STD0 ? " The specification does not state a method; the least restrictive method is followed." : ""),
 };
 // ---- sources ----
 const CW_SRC_PICK = ["Client's document","Our drawing (GAD)","Our standard","Test report","Maker's data","Assumed"];
@@ -68846,6 +68862,8 @@ const cwLocked = (s)=> /^(OA|Quote) /.test(String(s||""));
 const cwSrcSafe = (s)=>{ s = String(s||""); if(!s) return ""; if(/^(OA|Quote) /.test(s)) return /model/.test(s) ? "Model" : "Datasheet"; if(/^Picked by/.test(s)) return "Selected"; if(/^Our standard/.test(s)) return "Standard"; if(/^(Entered by|Same as|Old default|From )/.test(s)) return "Given"; return s.split(/, by |\. |, confirmed/)[0]; };
 const cwOptTxt = (v)=> v===PD_NONE ? "No more layers" : v;
 const cwFrozen = (r)=> !!r && (r.status==="Checked" || !!(r.results && r.results.sent));
+const CW_OLDSTOP = "Not done: this draft still shows the figures of the earlier rules, and its clogged pressure drop may be too low. Press ✎ Edit, then “Use the present rules”, answer what is open and Save.";
+const cwPdOldRec = (r)=> !!r && r.calc_type==="pd" && !!(r.results && (r.results.declare||[]).length) && !(Number(r.results.ru)>=2);
 const cwFrozenTxt = (r)=>{ const s = r.results && r.results.sent; return "R"+r.rev+" was "+[r.status==="Checked" ? "checked by "+(r.checked_by||"")+(r.checked_at?" on "+cwDmy(r.checked_at):"") : "", s ? "sent to the client on "+cwDmy(s.at) : ""].filter(Boolean).join(" and "); };
 // ---- what the OA / quote says: its datasheets, BOM lines, description and model ----
 const CW_FACTS = {};
@@ -68918,7 +68936,8 @@ function cwPull(def, F, sl, vals){
   const mk = (g, f)=> g.map(x=>({ v:f(x), show:x.text, from:x.from.join(" and ") })); const rawOf = (g)=> g.map(x=>x.from.join(" and ")+": "+x.text).join(" · ");
   const setG = (k, g, f, u)=>{ if(!g.length) return; const c = mk(g,f).filter(x=>x.v!=null && !(typeof x.v==="number" && !isFinite(x.v))).map(x=>u?{ ...x, u, show:x.show }:x); if(c.length!==g.length) put(k,[],rawOf(g)); else { const d = []; c.forEach(x=>{ const y = d.find(z=>z.v===x.v); if(y) y.from += " and "+x.from; else d.push({ ...x }); }); put(k, d, rawOf(g), d.length>1?"differ":"one"); } };
   const mstr = (kind)=>(x)=>{ if(!CW_PD) return null; const s = CW_PD.specs.filter(z=>{ const e = cwElSig(z.shape+" "+z.spec); return e && e.kind===kind && cwSigEq(e.sig,x.sig); }); const ex = s.filter(z=>cwElSig(z.shape+" "+z.spec).sig===x.sig); return ex.length ? ex[0].key : s.length===1 ? s[0].key : null; };
-  const mp = (x)=>{ const a = x.sig.slice(1).split("x"); return { n:Number(a[0]), w:PD_SWG[Number(a[1])] }; }, pp = (x)=>{ const a = x.sig.slice(1).split("/"); return { h:Number(a[0]), t:Number(a[1]), p:Number(a[2]) }; };
+  const mill = (x)=>{ const k = mstr("mesh")(x); const z = k && CW_PD && CW_PD.specMap[k]; return z && z.mill ? z.mill : 0; }, mp = (x)=>{ const a = x.sig.slice(1).split("x"); return { n:Number(a[0]), w:mill(x) || PD_SWG[Number(a[1])] }; }, pp = (x)=>{ const a = x.sig.slice(1).split("/"); return { h:Number(a[0]), t:Number(a[1]), p:Number(a[2]) }; };
+  if(def.id==="sep" || def.id==="fa") mesh.forEach(x=>{ const w = mill(x); if(w) x.text += " (mill's wire "+w+" mm)"; });
   if(def.id==="pd"){
     if(m){ txt("pd_item",m.item,"Model "+o.model,W+" model"); txt("pd_series",m.series,"Model "+o.model,W+" model"); txt("pd_size",m.size,"Model "+o.model,W+" model"); }
     const sv = row(CW_PULL_LAB.service)[0]; if(sv) txt("pd_svc", cwSvcOf(sv.v), sv.l+": "+sv.v);
@@ -68936,7 +68955,7 @@ function cwPull(def, F, sl, vals){
     const L = []; if(perf.length) L.push(["perf",perf]); if(mesh.length) L.push(["mesh",mesh]);
     L.forEach(([k,g],i)=>setG("pd_l"+(i+1), g, mstr(k))); if(L.length===2) txt("pd_l3",PD_NONE,rawOf(perf)+" · "+rawOf(mesh),W+" datasheet (two layers)");
     const rt = row(CW_PULL_LAB.ratio)[0]; if(rt){ const a = rt.v.match(/(\d+(?:\.\d+)?)\s*(?:times|x\b|:\s*1)/i) || rt.v.match(/^(\d+(?:\.\d+)?)$/), b = rt.v.match(/(\d+(?:\.\d+)?)\s*%/); const v = a ? Number(a[1]) : b ? Number(b[1])/100 : null; put("pd_prom", v>0 ? [{ v, show:v+" : 1", from:DS }] : [], rt.l+": "+rt.v); }
-    num("pd_alw",CW_PULL_LAB.dpc,["dp"]); num("__dpd",CW_PULL_LAB.dpd,["dp"]);
+    num("pd_alw",CW_PULL_LAB.dpc,["dp"]); num(["__dpd","pd_alwd"],CW_PULL_LAB.dpd,["dp"]);
     const cl = row(CW_PULL_LAB.dpd)[0]; if(cl){ const z = cl.l.match(/(\d+)\s*%/) || cl.v.match(/(\d+)\s*%/); if(z && PD_TE[z[1]]) txt("pd_clog",z[1],cl.l+": "+cl.v); }
   } else {
     num("Pop",CW_PULL_LAB.opp,["p"]); num("P",CW_PULL_LAB.dp,["p"]); num("Ph",CW_PULL_LAB.hyd,["p"]); num("T",CW_PULL_LAB.dt,["temp"]); num("CA",CW_PULL_LAB.ca,["len"]); num("mdmt",CW_PULL_LAB.mdmt,["temp"]); num("Qmax",CW_PULL_LAB.flow,["flow"]);
@@ -68969,8 +68988,8 @@ const CW_PIC = { hatch:(x,on)=>"<g opacity='"+(on?1:.28)+"'><rect x='"+x+"' y='6
   one:"", };
 const cwPicSvg = (k)=> "<svg viewBox='0 0 190 76' width='190' height='76' aria-hidden='true'>"+(k==="LOS" ? CW_PIC.holes(63,1)+[1,2,3,4,5,6,7].map(i=>"<path d='M"+(63+i*8)+" 6v64M63 "+(6+i*8)+"h64' stroke='#1c1f1a' stroke-width='2'/>").join("") : k==="LRM" ? CW_PIC.hatch(20,1)+CW_PIC.holes(106,0) : CW_PIC.hatch(20,0)+CW_PIC.holes(106,1))+"</svg>";
 const CW_CARDS = {
-  pd_meth:[["LRM","LRM: least restrictive method","Only the layer with the most opening is counted. Our standard when the specification says nothing."],["LOS","LOS: line of sight","Only what you can see straight through all layers. The openings are multiplied."]],
-  fa_basis:[["MRL","Most restrictive layer","Only the layer with the least opening is counted."],["LRM","Least restrictive layer (LRM)","Only the layer with the most opening is counted. Our standard when the specification says nothing."],["LOS","All layers in line (LOS)","Only what you can see straight through. The openings are multiplied."]] };
+  pd_meth:[["TGT","Tighter layer","The flow must pass every layer, so the layer with the lowest open area decides. Our standard when the specification says nothing."],["LRM","LRM: least restrictive method","Only the layer with the most opening is counted. Pick it only when the client's specification asks for it."],["LOS","LOS: line of sight","Only what you can see straight through all layers. The openings are multiplied."]],
+  fa_basis:[["MRL","Most restrictive layer","Only the layer with the least opening is counted. Our standard when the specification says nothing."],["LRM","Least restrictive layer (LRM)","Only the layer with the most opening is counted. Pick it only when the client's specification asks for it."],["LOS","All layers in line (LOS)","Only what you can see straight through. The openings are multiplied."]] };
 
 // a calculation saved before this build: a choice that still holds the old pre-filled answer has to be confirmed
 function cwOldMark(def, vals, src){ def.inputs(vals).forEach(x=>{ const v = vals[x.k]; if(v===undefined || v===null || v==="") return; if((x.dim==="text" && x.def!==PD_PICK && v===x.def) || (x.keep && Number(v)===Number(x.def))) src[x.k] = "Old default"+CW_NC; }); return src; }
@@ -69078,6 +69097,7 @@ const CW_CALCS = [
      {k:"wh",label:"Hydro test weight should be",fx:"empty + V · 1000",dim:"mass",js:(I,R)=>I.We+R.vt*1000,xl:"{We}+[vt]*1000",flag:(I,R)=>Math.abs(R.wh-I.Wh)>0.05*R.wh} ],
    declare:()=>[ {label:"Volume",step:"vt"} ] },
  { id:"fa", grp:"Strainer performance", name:"Free area", sub:"Open area ratio, multi-layer element",
+   warn:(I)=> I.fa_why===CW_WHY_STD0 ? [["bad","This calculation took LRM as our standard. Since 29/12/2026 our standard is the most restrictive (tighter) layer when the client's specification names no method. Check it before it is used again."]] : [],
    inputs:(I)=>{ const shape = I.fa_shape || ""; const n = Math.max(0,Math.min(5,Math.round(Number(I.fa_nl)||0)));
      const base = [ {k:"fa_item",label:"Item / size / filtration (for the report)",dim:"free",def:"Y Type Strainer 80NB"},
        {k:"fa_line",label:"Line size (inlet nozzle ID)",dim:"len",def:80},
@@ -69088,7 +69108,7 @@ const CW_CALCS = [
        {k:"fa_lf",label:"Lining factor (1 = no allowance)",dim:"plain",def:1,std:1,stdTxt:"No allowance: 1"},
        {k:"fa_nl",label:"Number of layers",dim:"text",def:"2",opts:["1","2","3","4","5"]},
        {k:"fa_basis",label:"Open area to use",dim:"text",def:CW_FA_BASIS[0],opts:CW_FA_BASIS} ];
-     if(CW_FA_BASIS.includes(I.fa_basis)) base.push({k:"fa_why",label:"Who decided this basis?",dim:"text",def:PD_PICK,opts:pdWithCur(I.fa_basis===CW_FA_BASIS[1]?[CW_WHY_SPEC,CW_WHY_STD]:[CW_WHY_SPEC,CW_WHY_TH], I.fa_why)});
+     if(CW_FA_BASIS.includes(I.fa_basis)) base.push({k:"fa_why",label:"Who decided this basis?",dim:"text",def:PD_PICK,opts:pdWithCur(I.fa_basis===CW_FA_BASIS[0]?[CW_WHY_SPEC,CW_WHY_STD]:[CW_WHY_SPEC,CW_WHY_TH], I.fa_why)});
      for(let i=1;i<=n;i++){ base.push({k:"fa_t"+i,label:"Layer "+i+" — type",dim:"text",def:i===1?"Perforated sheet":"Wire mesh",opts:CW_LAYER_TYPES,layer:i},
        {k:"fa_s"+i,label:"Layer "+i+" — hole / opening size",dim:"len",def:i===1?6:1.64,layer:i},
        {k:"fa_o"+i,label:"Layer "+i+" — open area",dim:"pct",def:i===1?40.3:41.7,layer:i},
@@ -69150,7 +69170,8 @@ const PD_SWG = {1:7.62,2:7.01,3:6.401,4:5.893,5:5.385,6:4.877,7:4.47,8:4.064,9:3
   41:0.112,42:0.102,43:0.091,44:0.081,45:0.071,46:0.061,47:0.051,48:0.041};
 const PD_SCREEN_SHAPES = ["Perforated Sheet","Mesh","Wedge Wire","Sintered Mesh"];
 const PD_SVC = ["Liquid","Gas","Vapour","Steam"];
-const PD_PICK = "— pick —", PD_NONE = "— none —", PD_LOS = "LOS — line of sight (net)", PD_LRM = "LRM — least restrictive";
+const PD_PICK = "— pick —", PD_NONE = "— none —", PD_LOS = "LOS — line of sight (net)", PD_LRM = "LRM — least restrictive", PD_TGT = "Tighter layer — lowest % open";
+const PD_METH = { TGT:PD_TGT, LRM:PD_LRM, LOS:PD_LOS }, PD_NOFACTOR = " (no factor listed in Table E; increase expected to be small)";
 const PD_XT = 0.70;
 // Table A (area ratio factor C): perforated plate by % open (cols 60/50/40/30/20), mesh lined (50/40/30)
 const PD_TA = { cols:[60,50,40,30,20], small:[0.45,0.55,0.7,1,1.15], big:[0.65,0.8,1,1.4,2.15], mcols:[50,40,30], mesh:[1.05,1.05,1.2] };
@@ -69158,7 +69179,7 @@ const PD_TA = { cols:[60,50,40,30,20], small:[0.45,0.55,0.7,1,1.15], big:[0.65,0
 const PD_TD = { vis:[10,25,100,200,500,750,1000,1500,2000], v1:[1.15,1.25,1.4,1.5,1.6,1.65,1.7,1.8,1.9],
   m5:[1.08,1.25,1.5,1.88,3.25,3.75,4.5,6.25,8.25], m20:[1.3,2,3,4.5,10,12,15,22,30], m40:[1.4,2.2,4,7,15,24,30,42,60], m300:[1.5,2.5,6.5,11.5,25,36,50,75,100] };
 const PD_TD_COL = { m5:"5 mesh", m20:"20 mesh", m40:"30, 40 mesh", m300:"60 – 300 mesh" };
-// Table E: clogging % → factor by free straining area ratio (cols 10,8,6,4,3,2,1 : 1). 0 = "–" in the table = no extra loss (1.0); -1 = outside the table
+// Table E: clogging % → factor by free straining area ratio (cols 10,8,6,4,3,2,1 : 1). 0 = "–" in the table = no factor listed (1.0 is used and the report says so); -1 = outside the table
 const PD_TE_R = [10,8,6,4,3,2,1];
 const PD_TE = { "10":[0,0,0,0,0,0,3.15], "20":[0,0,0,0,0,1.15,3.9], "30":[0,0,0,0,0,1.4,5], "40":[0,0,0,0,0,1.8,6.65], "50":[0,0,0,0,1.25,2.5,9.45],
   "60":[0,0,0,1.15,1.8,3.7,14.5], "70":[0,0,0,1.75,2.95,6.4,26], "80":[0,1.1,1.75,3.6,6.25,14,58], "90":[2.3,3.45,6,13.5,24,55,-1] };
@@ -69167,7 +69188,7 @@ const pdSizeLab = (sz)=>{ const t = String(sz||"").trim().toUpperCase().replace(
   return m ? (m[1]+"NB"+(m[2]?" x "+m[2]+"NB":"")) : String(sz||"").trim(); };
 const pdNB = (lab)=>{ const m = String(lab||"").match(/^(\d+(?:\.\d+)?)/); return m ? Number(m[1]) : NaN; };
 function pdBore(nb, sch){ const r = PD_PIPE[Math.round(nb)]; const i = PD_SCHI[sch]; if(!r || !i || r[i]==null) return NaN; return r[0]-2*r[i]; }
-function pdParse(shape, spec){
+function pdParse(shape, spec, wire){   // wire = the mill's diameter from the spec master, mm
   const t = String(spec||""); const o = { shape, kind: shape==="Mesh" ? "mesh" : "perf", pct:null, mesh:null, open:null, how:"" };
   if(shape==="Perforated Sheet"){
     const hd = t.match(/(\d+(?:\.\d+)?)\s*mm\s*(?:square\s*)?hole/i) || t.match(/(\d+(?:\.\d+)?)\s*(?:mm)?\s*(?:square\s*)?hole/i);
@@ -69177,9 +69198,9 @@ function pdParse(shape, spec){
     return o; }
   if(shape==="Mesh"){
     const mw = t.match(/(\d+(?:\.\d+)?)\s*(?:mesh|mesg)?\s*[x×-]\s*(\d+)\s*swg/i);
-    if(mw){ const n = Number(mw[1]), w = PD_SWG[Number(mw[2])]; o.mesh = n;
-      if(w){ const P = 25.4/n; if(P>w){ o.open = P-w; o.pct = Math.pow((P-w)/P,2)*100; o.how = "((25.4/n − wire) / (25.4/n))², wire "+mw[2]+" SWG = "+w+" mm"; } } return o; }
-    const mn = t.match(/(\d+(?:\.\d+)?)\s*(?:mesh|mesg)\b/i); if(mn){ o.mesh = Number(mn[1]); return o; }
+    if(mw){ const n = Number(mw[1]), P = 25.4/n; o.swgMm = PD_SWG[Number(mw[2])] || null; const mill = Number(wire)>0 && Number(wire)<P; const w = mill ? Number(wire) : o.swgMm; o.mesh = n; o.mill = mill ? w : 0;
+      if(w){ if(P>w){ o.open = P-w; o.pct = Math.pow((P-w)/P,2)*100; o.how = "((25.4/n − wire) / (25.4/n))², wire "+(mill ? w+" mm (mill's diameter)" : mw[2]+" SWG = "+w+" mm"); } } return o; }
+    const mn = t.match(/(\d+(?:\.\d+)?)\s*(?:mesh|mesg)\b/i); if(mn){ o.mesh = Number(mn[1]); const P = 25.4/o.mesh, w = Number(wire); if(w>0 && w<P){ o.mill = w; o.open = P-w; o.pct = Math.pow((P-w)/P,2)*100; o.how = "((25.4/n − wire) / (25.4/n))², wire "+w+" mm (mill's diameter)"; } return o; }
     const mu = t.match(/(\d+(?:\.\d+)?)\s*micron/i); if(mu){ o.open = Number(mu[1])/1000; return o; }
     return o; }
   const mu = t.match(/(\d+(?:\.\d+)?)\s*micron/i); if(mu) o.open = Number(mu[1])/1000;
@@ -69195,6 +69216,9 @@ function pdMeshCol(layers){
 const pdTaIdx = (cols, x)=>{ const i = cols.findIndex(c=>x>=c); return i<0 ? cols.length-1 : i; };
 function pdTaFactor(kind, pct, big){ if(kind==="mesh"){ const i = pdTaIdx(PD_TA.mcols, pct); return { f:PD_TA.mesh[i], col:PD_TA.mcols[i], tbl:"mesh lined" }; }
   const i = pdTaIdx(PD_TA.cols, pct); return { f:(big?PD_TA.big:PD_TA.small)[i], col:PD_TA.cols[i], tbl:"perforated plate" }; }
+// 2026-12-29T07:30:00Z: mesh lined is read on a straight line between the columns, so a hair of wire no longer jumps a column. Perforated plate stays on the column at or below.
+function pdTaMesh(x){ const c = PD_TA.mcols, f = PD_TA.mesh; if(!(x>=0)) return NaN; if(x>=c[0]) return f[0]; for(let i=0;i<c.length-1;i++) if(x>=c[i+1]) return f[i+1]+(x-c[i+1])*(f[i]-f[i+1])/(c[i]-c[i+1]); return f[f.length-1]; }
+function pdTaMeshXl(x){ const c = PD_TA.mcols, f = PD_TA.mesh; let e = String(f[f.length-1]); for(let i=c.length-2;i>=0;i--) e = "IF("+x+">="+c[i+1]+","+f[i+1]+"+("+x+"-"+c[i+1]+")*("+f[i]+"-"+f[i+1]+")/("+c[i]+"-"+c[i+1]+"),"+e+")"; return "IF("+x+">="+c[0]+","+f[0]+","+e+")"; }
 function pdTaXl(kind, x, big){ if(kind==="mesh") return "IF("+x+">=50,1.05,IF("+x+">=40,1.05,1.2))";
   const v = big ? PD_TA.big : PD_TA.small; return "IF("+x+">=60,"+v[0]+",IF("+x+">=50,"+v[1]+",IF("+x+">=40,"+v[2]+",IF("+x+">=30,"+v[3]+","+v[4]+"))))"; }
 function pdInterp(ys, x){ const xs = PD_TD.vis; if(!(x>=0)) return NaN; if(x<=xs[0]) return 1+(x/xs[0])*(ys[0]-1);
@@ -69226,7 +69250,7 @@ async function cwPdLoad(force){
   const [mr, cv, sp] = await Promise.all([
     pagedRead(()=>sb.from("model_tbl").select("item,model,size,category,archived_at")),
     cwPdReadAll("cv_table_tbl","*").catch(e=>({ __err:e })),
-    pagedRead(()=>sb.from("material_spec").select("material_spec,material_shape,retired").in("material_shape",PD_SCREEN_SHAPES)) ]);
+    pagedRead(()=>sb.from("material_spec").select("*").in("material_shape",PD_SCREEN_SHAPES)) ]);
   const byModel = {}, series = {}, sizes = {}, cats = {};
   ((mr && mr.data)||[]).forEach(m=>{ const code = String(m.model||"").trim(); const item = String(m.item||"").trim(); if(!code || !item || m.archived_at) return;
     const ser = bfSeries(code); const size = pdSizeLab(m.size); if(!ser || ser==="—") return;
@@ -69241,7 +69265,7 @@ async function cwPdLoad(force){
   const cvRows = Array.isArray(cv) ? cv : []; const cvMap = {};
   cvRows.forEach(r=>{ cvMap[r.item+"|"+r.series+"|"+pdSizeLab(r.size)] = r; });
   const specs = ((sp && sp.data)||[]).filter(r=>!r.retired && String(r.material_spec||"").trim()).map(r=>{ const key = r.material_shape+" · "+String(r.material_spec).trim();
-      return { key, shape:r.material_shape, spec:String(r.material_spec).trim(), ...pdParse(r.material_shape, r.material_spec) }; })
+      return { key, shape:r.material_shape, spec:String(r.material_spec).trim(), ...pdParse(r.material_shape, r.material_spec, r.wire_dia_mm) }; })
     .sort((a,b)=> PD_SCREEN_SHAPES.indexOf(a.shape)-PD_SCREEN_SHAPES.indexOf(b.shape) || naturalCompare(a.spec,b.spec));
   const specMap = {}; specs.forEach(s=>{ specMap[s.key] = s; });
   CW_PD = { at:Date.now(), byModel, items:Object.keys(S).sort((a,b)=>a.localeCompare(b)), series:S, sizes:Z, cats:C, cvRows, cvMap, specs, specMap, cvErr: cv && cv.__err ? (cv.__err.message||String(cv.__err)) : "" };
@@ -69250,13 +69274,17 @@ async function cwPdLoad(force){
 const pdCvRow = (item, ser, size)=> CW_PD ? CW_PD.cvMap[item+"|"+ser+"|"+size] || null : null;
 const pdCat = (item, ser)=> CW_PD ? (CW_PD.cats[item+"|"+ser] || "") : "";
 const pdSpec = (key)=> CW_PD && key ? CW_PD.specMap[key] || null : null;
+// the wire a calculation uses: the earlier rules know only SWG; an issued one keeps the wire it was issued with
+const pdSpecI = (I, key)=>{ const sp = pdSpec(key); if(!sp || sp.shape!=="Mesh") return sp; const w = I.__old ? 0 : I.__wire ? Number(I.__wire[key])||0 : (sp.mill||0); return w===(sp.mill||0) ? sp : { key, spec:sp.spec, ...pdParse(sp.shape, sp.spec, w) }; };
 const pdWithCur = (opts, v)=> (v && !opts.includes(v)) ? [...opts, v] : opts;
 const pdNum = (v,d)=> cwNum(v, d);
+const pdDash = (I,R)=> !I.__old && R && pdTe(I.pd_clog, R.Ru).dash ? PD_NOFACTOR : "";   // the table prints "–": say so, not just the same figure
 // ---- the calculation ----
 const PD_DEF = { id:"pd", grp:"Strainer performance", name:"Pressure drop", sub:"Strainer ΔP — liquid, gas, vapour, steam",
-  warn:(I,R,P)=>{ const o = []; const pr = I.pd_rat===CW_RAT_P ? I.pd_prom : P && P.pd_prom && P.pd_prom.c.length===1 ? P.pd_prom.c[0].v : null; const m = I.pd_meth===PD_LRM ? "LRM" : "LOS";
+  warn:(I,R,P)=>{ const o = []; const pr = I.pd_rat===CW_RAT_P ? I.pd_prom : P && P.pd_prom && P.pd_prom.c.length===1 ? P.pd_prom.c[0].v : null; const m = I.pd_meth===PD_TGT ? "the tighter layer" : I.pd_meth===PD_LRM ? "LRM" : "LOS";
     if(pr>0) o.push(R.R<pr ? ["bad","By "+m+" this strainer has a ratio of "+cwNum(R.R,2)+" : 1, but the datasheet promises "+cwNum(pr,2)+" : 1. Check the method with the client's specification, or ask the Technical Head."] : ["ok","By "+m+" this strainer has a ratio of "+cwNum(R.R,2)+" : 1. The "+cwNum(pr,2)+" : 1 on the datasheet is met."]);
-    const q = P && P.__dpd && P.__dpd.c.length===1 ? P.__dpd.c[0] : null; if(q && R.dd>q.v*1.0001) o.push(["bad","The datasheet allows "+q.show+" when clogged. This calculation gives "+cwNum(cwFromSI(R.dd,"dp",q.u),3)+" "+q.u+"."]); 
+    const q = P && P.__dpd && P.__dpd.c.length===1 ? P.__dpd.c[0] : null; if(!I.__old && R.dd>I.pd_alwd*1.0001) o.push(["bad","The allowed pressure drop when clogged is "+cwNum(cwFromSI(I.pd_alwd,"dp","bar"),3)+" bar. This calculation gives "+cwNum(cwFromSI(R.dd,"dp","bar"),3)+" bar."]);
+    if(I.__old && q && R.dd>q.v*1.0001) o.push(["bad","The datasheet allows "+q.show+" when clogged. This calculation gives "+cwNum(cwFromSI(R.dd,"dp",q.u),3)+" "+q.u+"."]); 
     return o; },
   inputs:(I)=>{
     const P = CW_PD || { items:[], series:{}, sizes:{}, specs:[] };
@@ -69303,16 +69331,17 @@ const PD_DEF = { id:"pd", grp:"Strainer performance", name:"Pressure drop", sub:
     for(let i=1;i<=4;i++){
       if(i>1 && (!I["pd_l"+(i-1)] || /^—/.test(I["pd_l"+(i-1)]))) break;   // no count asked: the next layer opens once this one is picked
       L.push({k:"pd_l"+i,label:"Screen layer "+i+(i===1?" (outermost — flow meets it first)":"")+" — spec from the master",dim:"text",def:PD_NONE,must:i===1,opts:pdWithCur(i===1?sk:[PD_NONE, ...sk], I["pd_l"+i]),layer:i});
-      const sp = pdSpec(I["pd_l"+i]); if(sp && sp.pct==null) L.push({k:"pd_o"+i,label:"Layer "+i+" — % open (can't be read from this spec)",dim:"pct",def:NaN,layer:i});
+      const sp = pdSpecI(I, I["pd_l"+i]); if(sp && sp.pct==null) L.push({k:"pd_o"+i,label:"Layer "+i+" — % open (can't be read from this spec)",dim:"pct",def:NaN,layer:i});
     }
-    L.push({k:"pd_meth",label:"Method for the free straining area",dim:"text",def:PD_LOS,opts:[PD_LRM,PD_LOS]});
-    if(I.pd_meth===PD_LRM || I.pd_meth===PD_LOS) L.push({k:"pd_why",label:"Who decided this method?",dim:"text",def:PD_PICK,opts:pdWithCur(I.pd_meth===PD_LRM?[CW_WHY_SPEC,CW_WHY_STD]:[CW_WHY_SPEC,CW_WHY_TH], I.pd_why)});
+    L.push({k:"pd_meth",label:"Method for the free straining area",dim:"text",def:PD_LOS,opts:[PD_TGT,PD_LRM,PD_LOS]});
+    if([PD_TGT,PD_LRM,PD_LOS].includes(I.pd_meth)) L.push({k:"pd_why",label:"Who decided this method?",dim:"text",def:PD_PICK,opts:pdWithCur(I.pd_meth===PD_TGT?[CW_WHY_SPEC,CW_WHY_STD]:[CW_WHY_SPEC,CW_WHY_TH], I.pd_why)});
     const row = pdCvRow(I.pd_item, I.pd_series, I.pd_size);
     if(!(row && Number(row.gross_ratio)>0)) L.push({k:"pd_gross",label:"Screen area ÷ pipe area, gross (not in the Cv table)",dim:"plain",def:NaN});
     L.push({k:"pd_rat",label:"Free straining area ratio to use for the clogged case",dim:"text",def:PD_PICK,opts:[CW_RAT_P,CW_RAT_C]});
     if(I.pd_rat===CW_RAT_P) L.push({k:"pd_prom",label:"Ratio promised to the client (3 means 3 : 1)",clabel:"Free straining area ratio, as in the datasheet",dim:"plain",def:NaN,needSrc:true});
     L.push({k:"pd_clog",label:"Clogging for the dirty case, %",dim:"text",def:"50",opts:Object.keys(PD_TE)});
     L.push({k:"pd_alw",label:"Allowed pressure drop, clean",dim:"dp",du:"bar",def:15,keep:true,needSrc:true,std:15,stdTxt:"Our standard: 0.15 bar"});
+    if(!I.__old) L.push({k:"pd_alwd",label:"Allowed pressure drop, "+(PD_TE[I.pd_clog]?I.pd_clog+"% ":"")+"clogged",dim:"dp",du:"bar",def:NaN,needSrc:true});
     if(svc) L.push({k:"pd_vl",label:"Allowed inlet velocity",dim:"vel",def:svc==="Liquid"?3:30,keep:true,needSrc:true,std:svc==="Liquid"?3:30,stdTxt:svc==="Liquid"?"Our standard for liquid: 3 m/s":"Our standard for gas, vapour and steam: 30 m/s"});
     return L; },
   steps:(I)=>{
@@ -69365,14 +69394,14 @@ const PD_DEF = { id:"pd", grp:"Strainer performance", name:"Pressure drop", sub:
       js:(I)=> I.pd_sch==="Enter bore" ? I.pd_bore : bore, xl: I.pd_sch==="Enter bore" ? "{pd_bore}" : (isFinite(bore)?String(Number(bore.toFixed(2))):"NA()"), flag:(I,R)=>!(R.bore>0)});
     out.push({k:"v",label:"Inlet velocity",fx:"Q / (π/4 × bore²)",dim:"vel",key:true,js:(I,R)=>R.Q/3600/(Math.PI/4*Math.pow(R.bore/1000,2)),xl:"[Q]/3600/(PI()/4*([bore]/1000)^2)",flag:(I,R)=>R.v>I.pd_vl});
     // screen layers — Table A factor per layer, multiplied (the 260087 method)
-    const lay = []; for(let i=1;i<=4;i++){ const key = I["pd_l"+i]; if(!key || /^—/.test(key)) break; const sp = pdSpec(key) || { kind:"perf", pct:null, spec:key, shape:"" }; lay.push({ i, sp }); }
+    const lay = []; for(let i=1;i<=4;i++){ const key = I["pd_l"+i]; if(!key || /^—/.test(key)) break; const sp = pdSpecI(I, key) || { kind:"perf", pct:null, spec:key, shape:"" }; lay.push({ i, sp }); }
     const oRefs = [], fRefs = [];
     lay.forEach(({ i, sp })=>{
       const pct = sp.pct; const known = pct!=null;
       out.push({k:"o"+i,label:"Layer "+i+" — "+(sp.spec||"")+" — % open"+(known?" (from the spec)":" (entered)"),fx:known?sp.how:"as entered",dim:"pct",js:(I)=>known?pct:I["pd_o"+i],xl:known?String(Number(pct.toFixed(4))):"{pd_o"+i+"}"});
       const kind = sp.kind;
-      out.push({k:"c"+i,label:"Layer "+i+" — Table A factor ("+(kind==="mesh"?"mesh lined":"perforated plate, "+(big?"50–1200NB":"25–40NB"))+")",fx:"column at or below the % open",dim:"plain",
-        js:(I,R)=>pdTaFactor(kind, R["o"+i], big).f, xl:pdTaXl(kind,"[o"+i+"]",big)});
+      out.push({k:"c"+i,label:"Layer "+i+" — Table A factor ("+(kind==="mesh"?"mesh lined":"perforated plate, "+(big?"50–1200NB":"25–40NB"))+")",fx:kind==="mesh" && !I.__old ? "interpolated on the % open" : "column at or below the % open",dim:"plain",
+        js:(I,R)=> kind==="mesh" && !I.__old ? pdTaMesh(R["o"+i]) : pdTaFactor(kind, R["o"+i], big).f, xl: kind==="mesh" && !I.__old ? pdTaMeshXl("[o"+i+"]") : pdTaXl(kind,"[o"+i+"]",big)});
       oRefs.push("[o"+i+"]"); fRefs.push("[c"+i+"]"); });
     out.push({k:"C",label:"Screen factor C (all layers)",fx:lay.length?"C1"+(lay.length>1?" × … × C"+lay.length:""):"no screen",dim:"plain",js:(I,R)=>lay.reduce((a,{i})=>a*R["c"+i],1),xl:fRefs.length?fRefs.join("*"):"1"});
     out.push({k:"P3",label:"ΔP with the screen — P3",fx:"P1 × C",dim:"dp",js:(I,R)=>R.pb*R.C,xl:"[pb]*[C]"});
@@ -69384,26 +69413,26 @@ const PD_DEF = { id:"pd", grp:"Strainer performance", name:"Pressure drop", sub:
         js:(I,R)=> col ? pdInterp(PD_TD[col], R.mu) : 1, xl: col ? pdInterpXl(PD_TD[col],"[mu]") : "1"});
       out.push({k:"dp",label:"PRESSURE DROP, CLEAN — P4",fx:"P3 × V1 × V2",dim:"dp",key:true,js:(I,R)=>R.P3*R.V1*R.V2,xl:"[P3]*[V1]*[V2]",flag:(I,R)=>R.dp>I.pd_alw});
     } else out.push({k:"dp",label:"PRESSURE DROP, CLEAN",fx:"P3 (no viscosity factor for gas / vapour)",dim:"dp",key:true,js:(I,R)=>R.P3,xl:"[P3]",flag:(I,R)=>R.dp>I.pd_alw});
-    const los = I.pd_meth!==PD_LRM;
-    out.push({k:"eff",label:"% open for the free area ratio — "+(los?"LOS (all layers multiplied)":"LRM (the layer with the most opening)"),fx:los?"o1 × o2 × …":"highest % open",dim:"pct",
-      js:(I,R)=> !lay.length ? 100 : los ? lay.reduce((a,{i})=>a*R["o"+i]/100,1)*100 : Math.max(...lay.map(({i})=>R["o"+i])),
-      xl: !oRefs.length ? "100" : los ? "100*"+oRefs.map(o=>"("+o+"/100)").join("*") : "MAX("+oRefs.join(",")+")"});
+    const tgt = I.pd_meth===PD_TGT, los = !tgt && I.pd_meth!==PD_LRM;
+    out.push({k:"eff",label:"% open for the free area ratio — "+(tgt?"tighter layer (the layer with the lowest opening)":los?"LOS (all layers multiplied)":"LRM (the layer with the most opening)"),fx:tgt?"lowest % open":los?"o1 × o2 × …":"highest % open",dim:"pct",
+      js:(I,R)=> !lay.length ? 100 : los ? lay.reduce((a,{i})=>a*R["o"+i]/100,1)*100 : (tgt?Math.min:Math.max)(...lay.map(({i})=>R["o"+i])),
+      xl: !oRefs.length ? "100" : los ? "100*"+oRefs.map(o=>"("+o+"/100)").join("*") : (tgt?"MIN(":"MAX(")+oRefs.join(",")+")"});
     const gr = row && Number(row.gross_ratio)>0 ? Number(row.gross_ratio) : null;
     out.push({k:"gross",label:"Screen area ÷ pipe area, gross"+(gr!=null?" (Cv table)":" (entered)"),fx:gr!=null?"Cv table":"as entered",dim:"plain",js:(I)=>gr!=null?gr:I.pd_gross,xl:gr!=null?String(gr):"{pd_gross}"});
     out.push({k:"R",label:"Free straining area ratio R",fx:"gross × % open",dim:"plain",js:(I,R)=>R.gross*R.eff/100,xl:"[gross]*[eff]/100"});
     const prom = I.pd_rat===CW_RAT_P;
     out.push({k:"Ru",label:"Ratio used for the clogged case"+(prom?" — as in the datasheet":" — as worked out above"),fx:prom?"datasheet":"R",dim:"plain",js:(I,R)=>prom?I.pd_prom:R.R,xl:prom?"{pd_prom}":"[R]"});
-    out.push({k:"CF",label:"Clogging factor, Table E ("+I.pd_clog+"% clogged; column at or below the ratio; “–” = 1.0)",fx:"Table E",dim:"plain",js:(I,R)=>pdTe(I.pd_clog, R.Ru).f,xl:pdTeXl("{pd_clog}","[Ru]"),flag:(I,R)=>!isFinite(R.CF)});
-    out.push({k:"dd",label:"PRESSURE DROP, "+I.pd_clog+"% CLOGGED",fx:"clean ΔP × CF",dim:"dp",key:true,js:(I,R)=>R.dp*R.CF,xl:"[dp]*[CF]"});
+    out.push({k:"CF",label:"Clogging factor, Table E ("+I.pd_clog+"% clogged; column at or below the ratio"+(I.__old?"; “–” = 1.0":"")+")",tail:pdDash,fx:"Table E",dim:"plain",js:(I,R)=>pdTe(I.pd_clog, R.Ru).f,xl:pdTeXl("{pd_clog}","[Ru]"),flag:(I,R)=>!isFinite(R.CF)});
+    out.push({k:"dd",label:"PRESSURE DROP, "+I.pd_clog+"% CLOGGED",tail:pdDash,fx:"clean ΔP × CF",dim:"dp",key:true,js:(I,R)=>R.dp*R.CF,xl:"[dp]*[CF]",flag:(I,R)=>!I.__old && R.dd>I.pd_alwd});
     return out; },
-  declare:(I)=>[ {label:"Pressure drop, clean",step:"dp"},{label:"Pressure drop, "+I.pd_clog+"% clogged",step:"dd"},{label:"Inlet velocity",step:"v"},{label:"Kv",step:"kv"} ],
+  declare:(I,R)=>[ {label:"Pressure drop, clean",step:"dp"},{label:"Pressure drop, "+I.pd_clog+"% clogged"+pdDash(I,R),step:"dd"},{label:"Inlet velocity",step:"v"},{label:"Kv",step:"kv"} ],
 };
 function cvNumTxt(v){ return Number(v).toLocaleString("en-IN",{ maximumFractionDigits:2 }); }
 // ---- size suggestion: when the clean ΔP or the velocity is too high (or the flow is choked) ----
 function pdSuggest(def, ev, vals){
   const I = ev.I, R = ev.R; if(!CW_PD) return null;
-  const vBad = R.v>I.pd_vl, dpBad = R.dp>I.pd_alw, ch = R.x!=null && R.Fg!=null && R.x>=R.Fg*PD_XT;
-  if(!(vBad||dpBad||ch) || !I.pd_item || I.pd_item===PD_PICK || !I.pd_series || I.pd_series===PD_PICK) return null;
+  const vBad = R.v>I.pd_vl, dpBad = R.dp>I.pd_alw, ddBad = !I.__old && R.dd>I.pd_alwd, ch = R.x!=null && R.Fg!=null && R.x>=R.Fg*PD_XT;
+  if(!(vBad||dpBad||ddBad||ch) || !I.pd_item || I.pd_item===PD_PICK || !I.pd_series || I.pd_series===PD_PICK) return null;
   const item = I.pd_item, ser = I.pd_series, cat = pdCat(item, ser), nb0 = pdNB(I.pd_size);
   const cands = [];
   (CW_PD.sizes[item+"|"+ser]||[]).filter(z=>pdNB(z)>=nb0).slice(0,5).forEach(z=>cands.push([ser,z]));
@@ -69415,20 +69444,20 @@ function pdSuggest(def, ev, vals){
     if(!cur && !(r && Number(r.cv_us)>0)) return { ser:s, size:z, open:true };
     const v2 = cur ? vals : { ...vals, pd_series:s, pd_size:z, pd_cvfrom:"Cv table (master)", pd_sch: vals.pd_sch==="Enter bore" ? "STD" : vals.pd_sch };
     const e2 = cur ? ev : cwEval(def, v2, false); const X = e2.R; const chk = X.x!=null && X.Fg!=null && X.x>=X.Fg*PD_XT;
-    return { ser:s, size:z, cur, cv: cur ? (I.pd_cvfrom==="Custom" ? null : (r?Number(r.cv_us):null)) : Number(r.cv_us), v:X.v, dp:X.dp, dd:X.dd, ok: isFinite(X.dp) && X.v<=I.pd_vl && X.dp<=I.pd_alw && !chk }; });
+    return { ser:s, size:z, cur, cv: cur ? (I.pd_cvfrom==="Custom" ? null : (r?Number(r.cv_us):null)) : Number(r.cv_us), v:X.v, dp:X.dp, dd:X.dd, ok: isFinite(X.dp) && X.v<=I.pd_vl && X.dp<=I.pd_alw && (I.__old || !(X.dd>I.pd_alwd)) && !chk }; });
   const pick = rows.find(r=>!r.cur && !r.open && r.ok) || null;
   const why = []; if(vBad) why.push("the inlet velocity is "+pdNum(R.v,2)+" m/s, above the "+pdNum(I.pd_vl,1)+" m/s limit");
-  if(dpBad) why.push("the clean pressure drop of "+pdNum(R.dp,3)+" kPa is above the allowable "+pdNum(I.pd_alw,2)+" kPa"); if(ch) why.push("the flow is choked");
+  if(dpBad) why.push("the clean pressure drop of "+pdNum(R.dp,3)+" kPa is above the allowable "+pdNum(I.pd_alw,2)+" kPa"); if(ddBad) why.push("the "+I.pd_clog+"% clogged pressure drop of "+pdNum(R.dd,3)+" kPa is above the allowable "+pdNum(I.pd_alwd,2)+" kPa"); if(ch) why.push("the flow is choked");
   const dReq = Math.sqrt(4*R.Q/3600/(Math.PI*I.pd_vl))*1000;
   const line = I.pd_size;
   const text = pick ? (
     "At the specified flow of "+pdNum(R.Q,2)+" m³/h ("+(svc==="Liquid" ? "liquid, SG "+pdNum(R.SG,3)+", "+pdNum(R.mu,2)+" cP" : svc.toLowerCase()+", inlet density "+pdNum(R.rho1,3)+" kg/m³")+"), a "+line+" "+ser+" strainer gives an inlet velocity of "+pdNum(R.v,2)+" m/s on a "+pdNum(R.bore,1)+" mm bore and a clean pressure drop of "+pdNum(R.dp,3)+" kPa ("+pdNum(R.dd,3)+" kPa at "+I.pd_clog+"% clogging). "+
     (vBad ? "The velocity is above the "+pdNum(I.pd_vl,1)+" m/s generally accepted for "+(svc==="Liquid"?"liquid":"gas / vapour")+" service, which raises erosion, noise and screen loading. " : "")+
-    (dpBad ? "The clean pressure drop is above the allowable "+pdNum(I.pd_alw,2)+" kPa. " : "")+(ch ? "The flow is choked at this size. " : "")+"\n\n"+
-    "A "+pick.size+" "+pick.ser+" strainer (Cv "+cvNumTxt(pick.cv)+") brings the inlet velocity to "+pdNum(pick.v,2)+" m/s and the clean pressure drop to "+pdNum(pick.dp,3)+" kPa ("+pdNum(pick.dd,3)+" kPa at "+I.pd_clog+"% clogging), within both limits. The calculation is the same as above, at the same conditions and screen."+
+    (dpBad ? "The clean pressure drop is above the allowable "+pdNum(I.pd_alw,2)+" kPa. " : "")+(ddBad ? "The clogged pressure drop is above the allowable "+pdNum(I.pd_alwd,2)+" kPa. " : "")+(ch ? "The flow is choked at this size. " : "")+"\n\n"+
+    "A "+pick.size+" "+pick.ser+" strainer (Cv "+cvNumTxt(pick.cv)+") brings the inlet velocity to "+pdNum(pick.v,2)+" m/s and the clean pressure drop to "+pdNum(pick.dp,3)+" kPa ("+pdNum(pick.dd,3)+" kPa at "+I.pd_clog+"% clogging), within the limits. The calculation is the same as above, at the same conditions and screen."+
     (pdNB(pick.size)>pdNB(line) ? "\n\nAs the strainer is larger than the "+line+" line, a concentric expander ("+line+" × "+pick.size+") is required at the inlet." : "")+
     "\n\nWe therefore recommend the "+pick.size+" "+pick.ser+" for this duty and request your confirmation.")
-    : "No "+(cat?cat.toLowerCase()+" ":"")+"strainer of the same family with a Cv in the Cv table meets both limits. Refer to the Technical Head.";
+    : "No "+(cat?cat.toLowerCase()+" ":"")+"strainer of the same family with a Cv in the Cv table meets the limits. Refer to the Technical Head.";
   return { why:"At "+pdNum(R.Q,2)+" m³/h, "+why.join(" and ")+". For "+pdNum(I.pd_vl,1)+" m/s the bore must be at least "+pdNum(dReq,0)+" mm (D = √(4Q / π·V)).",
     rows, pick, text, cat, skipped, item, ser };
 }
@@ -69465,27 +69494,27 @@ PD_DEF.pageExtra = (ev)=>{
     const rs = (CW_PD.sizes[I.pd_item+"|"+I.pd_series]||[]).map(z=>[z, pdCvRow(I.pd_item,I.pd_series,z)]).filter(([z,r])=>r && Number(r.cv_us)>0);
     if(rs.length) html += "<h3>Annexure-I — Cv chart, "+cwEsc(I.pd_item)+" "+cwEsc(I.pd_series)+"</h3><table><tr><th>Size</th><th>Cv (US)</th><th>Kv</th></tr>"+rs.map(([z,r])=>"<tr"+(z===I.pd_size?" class='ky'":"")+"><td>"+cwEsc(z)+"</td><td class='r'>"+cwEsc(cvNumTxt(r.cv_us))+"</td><td class='r'>"+cwEsc(cvNumTxt(Number(r.cv_us)*0.865))+"</td></tr>").join("")+"</table>";
   }
-  html += "<h3>Annexure-II — Table A: area ratio factor C</h3><table><tr><th rowspan='2'>Size range</th><th colspan='5'>Perforated plate — % open</th><th colspan='3'>Mesh lined — % open</th></tr><tr>"+PD_TA.cols.map(c=>"<th>"+c+"%</th>").join("")+PD_TA.mcols.map(c=>"<th>"+c+"%</th>").join("")+"</tr>"+
+  html += "<h3>Annexure-II — Table A: area ratio factor C</h3><table><tr><th rowspan='2'>Size range</th><th colspan='5'>Perforated plate — % open</th><th colspan='3'>Mesh lined — % open"+(ev.I.__old?"":" (interpolated)")+"</th></tr><tr>"+PD_TA.cols.map(c=>"<th>"+c+"%</th>").join("")+PD_TA.mcols.map(c=>"<th>"+c+"%</th>").join("")+"</tr>"+
     "<tr><td>25NB – 40NB</td>"+PD_TA.small.map(v=>"<td class='r'>"+v+"</td>").join("")+PD_TA.mesh.map(v=>"<td class='r'>"+v+"</td>").join("")+"</tr>"+
     "<tr><td>50NB – 1200NB</td>"+PD_TA.big.map(v=>"<td class='r'>"+v+"</td>").join("")+PD_TA.mesh.map(v=>"<td class='r'>"+v+"</td>").join("")+"</tr></table>"+
     "<h3>Table D: viscosity factors</h3><table><tr><th>Viscosity, cP</th><th>Perforation V1</th>"+Object.keys(PD_TD_COL).map(k=>"<th>V2, "+PD_TD_COL[k]+"</th>").join("")+"</tr>"+
     PD_TD.vis.map((x,i)=>"<tr><td class='r'>"+x+"</td><td class='r'>"+PD_TD.v1[i]+"</td>"+Object.keys(PD_TD_COL).map(k=>"<td class='r'>"+PD_TD[k][i]+"</td>").join("")+"</tr>").join("")+
     "</table><p>If no perforation is used, V2 is taken as 1. Below 10 cP the factors are interpolated from 1.0 at 0 cP.</p>"+
     "<h3>Table E: clogging factor by free straining area ratio R</h3><table><tr><th>% clogging</th>"+PD_TE_R.map(r=>"<th>"+r+":1</th>").join("")+"</tr>"+
-    Object.keys(PD_TE).map(k=>"<tr><td>"+k+"%</td>"+PD_TE[k].map(v=>"<td class='r'>"+(v===0?"–":v<0?"n/a":v)+"</td>").join("")+"</tr>").join("")+"</table>";
+    Object.keys(PD_TE).map(k=>"<tr><td>"+k+"%</td>"+PD_TE[k].map(v=>"<td class='r'>"+(v===0?"–":v<0?"n/a":v)+"</td>").join("")+"</tr>").join("")+"</table>"+(I.__old ? "" : "<p>“–”: the table lists no factor; the increase is expected to be small.</p>");
   return html;
 };
 CW_CALCS.push(PD_DEF);
 
 // ---- evaluation ----
 function cwEval(def, vals, blank){
-  const list = def.inputs(vals); const I = {};
+  const list = def.inputs(vals); const I = {}; if(vals.__old) I.__old = 1; if(vals.__wire) I.__wire = vals.__wire;
   list.forEach(x=>{ const v = vals[x.k]; const miss = (v===undefined || v===null || v==="");
     if(x.dim==="text") I[x.k] = miss ? (blank ? CW_ASK : x.def) : v;   // 2026-12-28T12:00:00Z: never a default
     else if(x.dim==="free") I[x.k] = miss ? (blank ? "" : x.def) : v;
     else I[x.k] = miss ? (blank ? NaN : Number(x.def)) : Number(v); });   // 2026-12-16T01:00:00Z: x.keep = a default that stands on a new record
   const steps = def.steps(I); const R = {}; const flags = {};
-  steps.forEach(s=>{ let v; try{ v = s.js(I,R); }catch(e){ v = NaN; } R[s.k] = v; try{ flags[s.k] = !!(s.flag && s.flag(I,R)); }catch(e){ flags[s.k] = false; } });
+  steps.forEach(s=>{ let v; try{ v = s.js(I,R); }catch(e){ v = NaN; } R[s.k] = v; try{ flags[s.k] = !!(s.flag && s.flag(I,R)); }catch(e){ flags[s.k] = false; } if(s.tail){ const t = s.tail(I,R); if(t && !s.label.endsWith(t)) s.label += t; } });
   return { list, I, steps, R, flags };
 }
 // result unit: the unit of the first input of that kind in this calc; else follow the system the inputs are in
@@ -69706,7 +69735,7 @@ function cwPageHtml(def, ev, units, link, meta){
   const stRows = ev.steps.map(s=>"<tr class='"+(ev.flags[s.k]?"fl":s.key?"ky":"")+"'><td>"+cwEsc(s.label)+(our&&cwSMean(def,s)?"<div style='color:#555;font-size:9px'>"+cwEsc(cwSMean(def,s))+"</div>":"")+"</td><td>"+cwEsc(s.fx)+"</td><td class='r'>"+cwEsc(cwShow(ev.R[s.k], s.dim, cwUnitFor(ev.list, units, s.dim)))+"</td></tr>").join("");
   const dc = cwDeclares(def, ev, units).map(d=>"<tr><td>"+cwEsc(d.label)+"</td><td class='"+(d.bad?"fl":"ky")+"'><b>"+cwEsc(d.value)+"</b></td></tr>").join("");
   const hist = (meta.hist||[]).length>1 ? "<h3>Revision history</h3><table><tr><th>Rev</th><th>Date</th><th>Prepared by</th><th>Reason</th><th>Result</th></tr>"+meta.hist.map(x=>"<tr><td>"+cwEsc(x.rev)+"</td><td>"+cwEsc(x.at)+"</td><td>"+cwEsc(x.by)+"</td><td>"+cwEsc(x.why)+"</td><td>"+cwEsc(x.res)+"</td></tr>").join("")+"</table>" : "";
-  const terms = CW_TERMS[def.id] ? "<h3>Terms used</h3><table>"+CW_TERMS[def.id].filter(t=> def.id!=="pd" || !/^(LRM|LOS)$/.test(t[0]) || (ev.I.pd_meth===PD_LRM)===(t[0]==="LRM")).map(t=>"<tr><td style='width:24%'><b>"+cwEsc(t[0])+"</b></td><td>"+cwEsc(t[1])+"</td></tr>").join("")+"</table>" : "";
+  const terms = CW_TERMS[def.id] ? "<h3>Terms used</h3><table>"+CW_TERMS[def.id].filter(t=> def.id!=="pd" || !/^(LRM|LOS|Tighter layer)$/.test(t[0]) || t[0]===(ev.I.pd_meth===PD_TGT?"Tighter layer":ev.I.pd_meth===PD_LRM?"LRM":"LOS")).map(t=>"<tr><td style='width:24%'><b>"+cwEsc(t[0])+"</b></td><td>"+cwEsc(t[1])+"</td></tr>").join("")+"</table>" : "";
   const note = CW_NOTE[def.id] ? "<div style='margin-top:10px;border:1px solid #1F3864;padding:5px 8px' class='mn'><b>Note on the method.</b> "+cwEsc(CW_NOTE[def.id](ev.I, ev.R))+"</div>" : "";
   return "<section class='pg'>"+cwHeadHtml(meta, def.name, link)+(our?"<div style='font-size:9.5px;color:#8a5a00;font-weight:700'>OUR COPY — not for the client</div>":"")+
     "<h3>Inputs</h3><table><tr><th>Input</th><th>Value</th><th>Source</th>"+(our?"<th style='width:34%'>What it means</th>":"")+"</tr>"+inRows+"</table>"+
@@ -70017,9 +70046,10 @@ function cwValidateInputs(def, vals, blank){
 const CW_META_TYPES = new Set(["dr_letter","cus_ref"]);   // rows in eng_calc_tbl that are not calculations
 const cwIsCalcRow = (r)=> !!r && !CW_META_TYPES.has(r.calc_type);
 const CW_CLIENT_RE = /(design pressure|operating pressure|pressure at the inlet|max(imum)? flow|flow rate|^flow\b|temperature|densit|viscos|molecular|gas sg|\bfluid\b|\bmedium\b)/i;
-const CW_PD_CLIENT = new Set(["pd_svc","pd_q","pd_qm","pd_qs","pd_qa","pd_rho","pd_mu","pd_nu","pd_p1","pd_t","pd_mw"]);
+const CW_PD_CLIENT = new Set(["pd_svc","pd_q","pd_qm","pd_qs","pd_qa","pd_rho","pd_mu","pd_nu","pd_p1","pd_t","pd_mw","pd_alwd"]);
 const CW_WHY = {
   pd_q:"The pressure drop rises with the square of the flow.", pd_qm:"The pressure drop rises with the square of the flow.", pd_qs:"The pressure drop rises with the square of the flow.", pd_qa:"The pressure drop rises with the square of the flow.",
+  pd_alwd:"To check the pressure drop of the strainer when it is clogged.",
   pd_svc:"A liquid, a gas and steam are worked out by different methods.",
   pd_rho:"The liquid pressure drop is directly proportional to the specific gravity.",
   pd_mu:"Selects the viscosity correction (Table D); a thicker liquid gives a higher pressure drop through the screen.", pd_nu:"Selects the viscosity correction (Table D); a thicker liquid gives a higher pressure drop through the screen.",
@@ -70228,14 +70258,18 @@ function CalcWorkbench({ user, start }){
     // 2026-12-28T12:00:00Z: saved before this build → an issued one stays as it was; in a draft the old pre-filled choices have to be confirmed
     (id==="pack" ? CW_PACK_CALCS : [id]).forEach(pid=>{ const pr = id==="pack" ? recOf(pid, s, Rf, rows) : r; const d = CW_CALCS.find(c=>c.id===pid); if(!pr || !d || (pr.results && pr.results.nd)) return;
       if(cwFrozen(pr)){ ns.__legacy = true; if(pid==="pd"){ if(!nv.pd_rat) nv.pd_rat = CW_RAT_C; if(!nv.pd_why) nv.pd_why = "As issued"; } if(pid==="fa" && !nv.fa_why) nv.fa_why = "As issued"; } else cwOldMark(d, nv, ns); });
+    // 2026-12-29T07:30:00Z: a finished pressure drop of the earlier rules keeps its figures until someone revises it; an issued one keeps its wire
+    if(id==="pd" && r){ if(cwPdOldRec(r)) nv.__old = 1; else if(cwFrozen(r) && r.results && r.results.wire) nv.__wire = r.results.wire; }
     return { vals:nv, units:nu, src:ns, raw:{}, rec:r };
   };
+  // the present rules: the old answer "our standard is LRM" no longer holds, so the method is asked again
+  const cwPdNew = (v)=>{ if(!v.__old && !v.__wire) return v; const c = { ...v }; delete c.__old; delete c.__wire; if(v.__old && c.pd_why===CW_WHY_STD0){ delete c.pd_why; delete c.pd_meth; } return c; };
   const cwUnfreeze = (id, x)=>{ delete x.src.__legacy; if(x.vals.pd_why==="As issued"){ delete x.vals.pd_why; delete x.vals.pd_rat; } if(x.vals.fa_why==="As issued") delete x.vals.fa_why; (id==="pack" ? CW_PACK_CALCS : [id]).forEach(pid=>{ const d = CW_CALCS.find(c=>c.id===pid); if(d) cwOldMark(d, x.vals, x.src); }); };
   const loadPage = (id, s, Rf, rows)=>{
     const st = pagesRef.current[pageKey(id, s)];
     if(st){ setVals(st.vals); setUnits(st.units); setSrc(st.src); setRaw(st.raw||{}); setDirty(true); }
-    else { const x = stateFromRec(id, s, Rf, rows); if(x.src.__legacy && revWhy.current[pageKey(id, s)]) cwUnfreeze(id, x);
-      setVals(x.vals); setUnits(x.units); setSrc(x.src); setRaw({}); setDirty(false);
+    else { const x = stateFromRec(id, s, Rf, rows); if(x.src.__legacy && revWhy.current[pageKey(id, s)]) cwUnfreeze(id, x); const rv = !!revWhy.current[pageKey(id, s)] && !!x.vals.__old; if(revWhy.current[pageKey(id, s)]) x.vals = cwPdNew(x.vals);
+      setVals(x.vals); setUnits(x.units); setSrc(x.src); setRaw({}); setDirty(rv);
       if(id==="asme"){ setExtInit(x.rec && x.rec.inputs ? x.rec.inputs.__asme || null : null); } else setExtInit(null); }
     setExt(null); setExtKey(k=>k+1); setBad({}); };
   const stash = ()=>{ if(dirty) pagesRef.current[curKey] = { vals, units, src, raw }; else delete pagesRef.current[curKey]; setCartTick(t=>t+1); };
@@ -70243,7 +70277,7 @@ function CalcWorkbench({ user, start }){
   const extBlock = (fn)=>{ if(!extDirty) return fn(); setDlg({ title:"Save the "+cwNameOf(cur)+" first?", body:"The "+cwNameOf(cur)+" page of Sl "+cwSlKey(sl)+" has a result that is not saved. It cannot wait in the cart. Leave it without saving?", okText:"Leave without saving", onOk:fn }); };
   const goSl = (s)=>{ if(cwSlKey(s)===cwSlKey(sl)) return; extBlock(()=>{ stash(); setSl(s); loadPage(cur, s); setMsg(null); }); };
   const setCur = (id)=>{ if(id===cur) return; extBlock(()=>{ stash(); setCurS(id); loadPage(id, sl); setMsg(null); }); };
-  const touch = ()=>{ setDirty(true); setMsg(null); };
+  const touch = ()=>{ setDirty(true); setMsg(null); if(cur==="pd") setVals(cwPdNew); };
   // ---- references ----
   const refItems = async (type, ref, rows)=>{
     if(type!=="internal") return await cwItems(ref);
@@ -70304,7 +70338,7 @@ function CalcWorkbench({ user, start }){
     (R.items||[]).forEach(it=>{ const rc = recOf(cur, it.sl); if(!rc) return; const x = stateFromRec(cur, it.sl); const a = cwApplyPull(d, facts, it.sl, x, false); if(a.diffs.length) o[cwSlKey(it.sl)] = a.diffs; }); return o; },[facts,cur,reg,pdTick,R]);
   const askRev = (id, s, Rf)=>{ const X = Rf || R; const f = (id==="pack" ? CW_PACK_CALCS : [id]).map(i=>cwLatest(regRef.current, i, X.type, X.ref, s)).filter(Boolean).find(cwFrozen); if(!f) return; const nx = Number(f.rev)+1;
     setDlg({ title:"Sl "+(cwSlKey(s)||"—")+" "+cwNameOf(id)+": "+cwFrozenTxt(f), body:"Do you only want to look, or make R"+nx+"? R"+nx+" starts with the values of R"+f.rev+". R"+f.rev+" stays as it is.", reason:true, ph:"e.g. client changed the mesh to 150, mail of 28/12", cancelText:"Only look", okText:"Make R"+nx,
-      onOk:(why)=>{ const k = pageKey(id, s); revWhy.current[k] = why; const y = stateFromRec(id, s, X); if(y.src.__legacy) cwUnfreeze(id, y); setVals(y.vals); setUnits(y.units); setSrc(y.src); setRaw({}); setEditing(true); setCartTick(t=>t+1); setMsg({ k:"warn", t:"Making R"+nx+" — change what is needed and Save. Reason: "+why }); } }); };
+      onOk:(why)=>{ const k = pageKey(id, s); revWhy.current[k] = why; const y = stateFromRec(id, s, X); if(y.src.__legacy) cwUnfreeze(id, y); if(y.vals.__old) setDirty(true); y.vals = cwPdNew(y.vals); setVals(y.vals); setUnits(y.units); setSrc(y.src); setRaw({}); setEditing(true); setCartTick(t=>t+1); setMsg({ k:"warn", t:"Making R"+nx+" — change what is needed and Save. Reason: "+why }); } }); };
   if(ok===null) return h("div",{style:{padding:24,color:colors.muted}},"Loading…");
   if(!ok) return h("div",{style:{padding:24}},h("b",null,"Engineering calculations"),h("div",{style:{fontSize:12.5,color:colors.muted,marginTop:6}},"Open to the Super Admin, the Technical Head and the Design & Estimation department. Ask the Super Admin if you need access."));
   const sel = R ? recOf(cur==="pack" ? CW_PACK_CALCS[0] : cur, sl) : null;
@@ -70336,7 +70370,7 @@ function CalcWorkbench({ user, start }){
       inputs[x.k] = { si: okv ? si : null, v: !okv ? null : (x.dim==="text"||x.dim==="free") ? si : Number((cwHasU(x.dim)?cwFromSI(si,x.dim,unitOf(x,st.units)):si).toPrecision(10)), u:unitOf(x,st.units), src:okv && si!==CW_ASK && si!=="" ? (st.src[x.k]||"") : "" }; if(si===CW_ASK) inputs[x.k].si = inputs[x.k].v = null; });
     const n = cwGapN(G.gaps);
     const results = { steps: n ? [] : ev.steps.map(s2=>({ k:s2.k, label:s2.label, si:ev.R[s2.k], shown:cwShow(ev.R[s2.k], s2.dim, cwUnitFor(ev.list, st.units, s2.dim)), flag:!!ev.flags[s2.k] })),
-      declare: n ? [] : cwDeclares(d, ev, st.units), gaps:G.gaps, nd:1 };
+      declare: n ? [] : cwDeclares(d, ev, st.units), gaps:G.gaps, nd:1, ...(id==="pd" && !st.vals.__old ? { ru:2, wire:Object.fromEntries([1,2,3,4].map(i=>st.vals["pd_l"+i]).filter(k=>k && pdSpec(k) && pdSpec(k).shape==="Mesh").map(k=>[k, (pdSpecI(st.vals, k)||{}).mill||0])) } : {}) };
     return { ...base, inputs, results }; };
   const dbErr = (e)=> /eng_calc_tbl/.test((e&&e.message)||"") ? "Run the SQL eng_calc_workbench_2026-10-27.sql first — the table for saved calculations is not there yet." : ((e&&e.message)||String(e));
   const insertRow = async (row)=>{ let { data, error } = await sb.from("eng_calc_tbl").insert(row).select("*");
@@ -70351,13 +70385,15 @@ function CalcWorkbench({ user, start }){
     const a = cwInSig(rec.inputs), b = cwInSig(row.inputs);
     const changed = Object.keys({ ...a, ...b }).filter(k=>JSON.stringify(a[k])!==JSON.stringify(b[k]));
     const extChanged = isExtId(id) && JSON.stringify((rec.results||{}).legacy)!==JSON.stringify(row.results.legacy);
-    if(!changed.length && !extChanged){ return false; }
+    const ruleChg = id==="pd" && cwPdOldRec(rec) && !st.vals.__old;
+    if(!changed.length && !extChanged && !ruleChg){ return false; }
     const gapKeys = new Set([...(((rec.results||{}).gaps||{}).client||[]), ...(((rec.results||{}).gaps||{}).our||[])].map(g=>g.k));
-    const onlyGaps = changed.every(k=>gapKeys.has(k) || (a[k] && a[k][0]===null) || !a[k]);
+    const onlyGaps = !ruleChg && changed.every(k=>gapKeys.has(k) || (a[k] && a[k][0]===null) || !a[k]);
     if(cwFrozen(rec)){   // 2026-12-28T12:00:00Z: checked or sent → the next revision, with its reason and what changed
       const lab = {}; const dd = CW_CALCS.find(c=>c.id===id); if(dd) dd.inputs(st.vals).forEach(x=>{ lab[x.k] = x.label; });
       const vw = (x)=> !x || x.v==null ? "—" : cwOptTxt(typeof x.v==="number" ? cwNum(x.v,4) : x.v)+(x.u?" "+x.u:"");
       const chg = isExtId(id) ? [] : Object.keys(row.inputs).filter(k=>vw((rec.inputs||{})[k])!==vw(row.inputs[k])).map(k=>({ k, label:lab[k]||k, old:vw((rec.inputs||{})[k]), new:vw(row.inputs[k]) }));
+      if(ruleChg) chg.push({ k:"__rules", label:"Rules of the calculation", old:"before 29/12/2026", new:"from 29/12/2026" });
       if(!chg.length && !isExtId(id)) return false;
       row.results = { ...row.results, rev:{ from:rec.rev, why:revWhy.current[pageKey(id,s)] || revWhy.current[pageKey("pack",s)] || "", by:who, at:new Date().toISOString(), chg } };
       await insertRow({ ...row, rev:Number(rec.rev)+1, status:"Draft", prepared_by:user && user.username });
@@ -70429,6 +70465,7 @@ function CalcWorkbench({ user, start }){
     setMsg({ k:"ok", t:"Reloaded from the database." }); });
   const markChecked = async ()=>{ const r = recOf(cur, sl); if(!r) return;
     if(curDirty){ setMsg({ k:"bad", t:"Save the changes first, then mark it checked." }); return; }
+    if(cur==="pd" && cwPdOldRec(r)){ setMsg({ k:"bad", t:CW_OLDSTOP }); return; }
     if(cwGapN((r.results||{}).gaps)){ setMsg({ k:"bad", t:"R"+r.rev+" still has missing data ("+cwRecState(r)[1]+"). Fill it in and Save, then mark it checked." }); return; }
     const ids = cur==="pack" ? CW_PACK_CALCS : [cur]; const recs = ids.map(id=>recOf(id, sl)).filter(Boolean);
     for(const x of recs){ const { error } = await sb.from("eng_calc_tbl").update({ status:"Checked", checked_by:user.username, checked_at:new Date().toISOString() }).eq("id",x.id);
@@ -70640,7 +70677,7 @@ function CalcWorkbench({ user, start }){
     h("span",{"data-cwmode":"1",style:{fontSize:12,fontWeight:700,color:ed?"#0f6e56":colors.muted}}, ed ? "✎ Editing" : froz ? "Look only — "+cwFrozenTxt(froz) : "Read-only — press ✎ Edit to change"),
     h("span",{style:{marginLeft:"auto",display:"inline-flex",gap:6,flexWrap:"wrap"}},
       recNow && recNow.status!=="Checked" && canCheck ? h("button",{"data-cwchk":"1",style:{...btnSmall,padding:"5px 10px"},onClick:markChecked},"Mark checked") : null,
-      recNow && !curDirty && !cwGapN((recNow.results||{}).gaps) && !(recNow.results||{}).sent ? h("button",{"data-cwsentcl":"1",title:"Press this after you send the PDF. A later change then makes a new revision.",style:{...btnSmall,padding:"5px 10px"},onClick:()=>setDlg({ title:"Mark R"+recNow.rev+" as sent to the client?", body:"After this it cannot be changed. A later change makes R"+(Number(recNow.rev)+1)+" with a reason.", okText:"Yes, it was sent", onOk:async()=>{ try{ for(const x of pageRecs(cur, sl)) await updateRow(x.id, { results:{ ...(x.results||{}), sent:{ at:new Date().toISOString(), by:who } } }); await loadReg(); setMsg({ k:"ok", t:"Marked as sent to the client ✔" }); }catch(e){ setMsg({ k:"bad", t:"Could not mark it: "+dbErr(e) }); } } })},"Mark as sent to client") : null,
+      recNow && !curDirty && !cwGapN((recNow.results||{}).gaps) && !(recNow.results||{}).sent ? h("button",{"data-cwsentcl":"1",title:"Press this after you send the PDF. A later change then makes a new revision.",style:{...btnSmall,padding:"5px 10px"},onClick:()=> cur==="pd" && cwPdOldRec(recNow) ? setMsg({ k:"bad", t:CW_OLDSTOP }) : setDlg({ title:"Mark R"+recNow.rev+" as sent to the client?", body:"After this it cannot be changed. A later change makes R"+(Number(recNow.rev)+1)+" with a reason.", okText:"Yes, it was sent", onOk:async()=>{ try{ for(const x of pageRecs(cur, sl)) await updateRow(x.id, { results:{ ...(x.results||{}), sent:{ at:new Date().toISOString(), by:who } } }); await loadReg(); setMsg({ k:"ok", t:"Marked as sent to the client ✔" }); }catch(e){ setMsg({ k:"bad", t:"Could not mark it: "+dbErr(e) }); } } })},"Mark as sent to client") : null,
       recNow && (recNow.results||{}).sent && canCheck ? h("button",{"data-cwunsent":"1",style:{...btnSmall,padding:"5px 10px"},onClick:()=>setDlg({ title:"R"+recNow.rev+" was not sent?", body:"This takes the sent mark away, so the same revision can be changed again.", okText:"Take the mark away", onOk:async()=>{ try{ for(const x of pageRecs(cur, sl)){ const z = { ...(x.results||{}) }; delete z.sent; await updateRow(x.id, { results:z }); } await loadReg(); setMsg({ k:"ok", t:"The sent mark is taken away ✔" }); }catch(e){ setMsg({ k:"bad", t:"Could not change it: "+dbErr(e) }); } } })},"Not sent") : null,
       !isExt && ed ? h("button",{style:{...btnSmall,padding:"5px 10px"},onClick:()=>setSystem("metric")},"All metric") : null,
       !isExt && ed ? h("button",{style:{...btnSmall,padding:"5px 10px"},onClick:()=>setSystem("imperial")},"All imperial") : null,
@@ -70685,6 +70722,10 @@ function CalcWorkbench({ user, start }){
       setVals(nv); setSrc(ns); setUnits(nu); setRaw({}); touch(); };
     const nxt = froz ? Number(froz.rev)+1 : 0; const bar = (k, bg, bd, ...c)=> h("div",{"data-cwbar":k,style:{margin:"10px 12px 0",padding:"8px 11px",borderRadius:8,border:"1px solid "+bd,background:bg,fontSize:12.5,display:"flex",flexWrap:"wrap",gap:8,alignItems:"center"}},...c);
     const bars = h(React.Fragment,null,
+      cur==="pd" && vals.__old ? bar("oldrules","#fff4d6","#e0a100", h("span",{style:{flex:"1 1 300px"}}, h("b",null,"These are the figures of the earlier rules (before 29/12/2026). "),
+          vals.pd_meth===PD_LRM && vals.pd_l2 && !/^—/.test(vals.pd_l2) ? "The free area was taken on the layer with the most opening (LRM), so the clogged pressure drop may be too low. " : "",
+          froz ? "Press Make R"+nxt+" to work it out by the present rules." : ed ? "They change to the present rules when you press the button, or when you change anything on this page." : "Press ✎ Edit to work it out by the present rules."),
+        ed ? h("button",{"data-cwnewrules":"1",style:{...btnSmall,padding:"5px 10px",fontWeight:700},onClick:touch},"Use the present rules") : null) : null,
       froz && !ed ? bar("frozen","#eef3fd","#b8cbe6", h("span",{style:{flex:"1 1 260px"}}, h("b",null,cwFrozenTxt(froz)+". "),"It is open to look at only."), h("button",{"data-cwmakerev":"1",style:{...btnSmall,padding:"5px 10px",fontWeight:700},onClick:()=>askRev(cur, sl)},"Make R"+nxt)) : null,
       froz && ed ? bar("rev","#fff4d6","#e0a100", h("span",null,h("b",null,"This will be R"+nxt+". "),"Reason: "+revWhy.current[curKey])) : null,
       dDiff.length ? bar("diff","#fdecea",colors.danger, h("div",{style:{flex:"1 1 300px"}}, h("b",null,"The "+oaW+" and this calculation do not agree."), dDiff.map(d=>h("div",{key:d.k},d.label+": here "+d.has+", "+oaW+" says "+d.says))), ed ? h("button",{"data-cwtake":"1",style:{...btnSmall,padding:"5px 10px",fontWeight:700},onClick:takeOa},"Take the values of the "+oaW) : h("span",null, froz ? "Make R"+nxt+" to correct it." : "Press ✎ Edit to correct it.")) : null,
@@ -70709,7 +70750,7 @@ function CalcWorkbench({ user, start }){
           ? h("div",{"data-cwlock":x.k,style:{...boxSt,display:"flex",gap:6,alignItems:"center",justifyContent:"space-between"}}, h("span",{style:{overflowWrap:"anywhere"}}, has ? vis(v) : "—"), h("span",{title:"Taken from the "+(R&&R.type==="quote"?"quote":"OA")+" and locked. To change it, correct it there."},"🔒"))
           : h("div",{"data-cwmany":x.k,style:{display:"flex",flexDirection:"column",gap:5}}, p.c.map((c,i)=>{ const on = has && cwSame(c.v,v);
               return h("button",{key:i,type:"button","data-cwcand":x.k+"|"+i,disabled:!ed,"aria-pressed":on,onClick:()=>pickC(c),style:{textAlign:"left",border:(on?"2px solid #0f7a5c":"1px solid #e0a100"),background:on?"#e8f5ee":"#fffaf0",borderRadius:6,padding:"5px 9px",fontSize:12.5,cursor:ed?"pointer":"default",fontFamily:"inherit",color:BL.dk}}, h("b",null,(on?"✓ ":"")+c.show), h("span",{style:{color:colors.muted}}," — "+c.from)); })))
-        : cardK ? h("div",{"data-cwcards":x.k,style:{display:"flex",flexWrap:"wrap",gap:8}}, cardK.map((c,i)=>{ const o = x.k==="pd_meth" ? (c[0]==="LRM"?PD_LRM:PD_LOS) : CW_FA_BASIS[i]; const on = v===o; const e2 = cwEval(def, { ...vals, [x.k]:o }, true).R; const f1 = def.id==="pd" ? e2.eff : e2.og, f2 = def.id==="pd" ? e2.R : e2.rat/100;
+        : cardK ? h("div",{"data-cwcards":x.k,style:{display:"flex",flexWrap:"wrap",gap:8}}, cardK.map((c,i)=>{ const o = x.k==="pd_meth" ? (PD_METH[c[0]]) : CW_FA_BASIS[i]; const on = v===o; const e2 = cwEval(def, { ...vals, [x.k]:o }, true).R; const f1 = def.id==="pd" ? e2.eff : e2.og, f2 = def.id==="pd" ? e2.R : e2.rat/100;
             const anyL = def.id==="pd" ? vals.pd_l1 && !/^—/.test(vals.pd_l1) : isFinite(f1);
             return h("button",{key:o,type:"button","data-cwcard":c[0],disabled:!ed,"aria-pressed":on,onClick:()=>setVal(x,o),style:{flex:"1 1 230px",textAlign:"left",border:on?"2px solid #0f7a5c":"1px solid "+(amb?"#e0a100":BL.bd),background:on?"#e8f5ee":"#fff",borderRadius:8,padding:"8px 10px",cursor:ed?"pointer":"default",fontFamily:"inherit",color:colors.text}},
               h("b",{style:{fontSize:13,color:BL.dk}},(on?"✓ ":"")+c[1]), h("div",{dangerouslySetInnerHTML:{__html:cwPicSvg(c[0])}}), h("div",{style:{fontSize:12}},c[2]),
@@ -70739,7 +70780,7 @@ function CalcWorkbench({ user, start }){
           ed && /^Old default/.test(s) ? h("button",{type:"button","data-cwconf":x.k,style:{...btnSmall,padding:"2px 8px",fontSize:11.5,borderColor:"#e0a100"},onClick:()=>{ setSrc(m=>({ ...m, [x.k]:"Picked by "+who })); touch(); }},"This is right: confirm") : null,
           ed && locked && has ? h("button",{type:"button","data-cwmis":x.k,style:lk,onClick:()=>setDlg({ title:"The app read “"+x.label+"” wrongly?", body:"The paper says “"+p.raw+"”. Use this only if the app read it wrongly. If the paper itself is wrong, correct the "+(R&&R.type==="quote"?"quote":"OA")+" first.", reason:true, ph:"What the paper really says", okText:"Fill it in myself",
             onOk:(why)=>{ setSrc(m=>({ ...m, [x.k]:"Entered by "+who+". The app had read “"+p.raw+"”: "+why })); touch(); } })},"Read wrongly?") : null)); };
-    const secOf = (x)=>{ if(def.id==="pd"){ if(/^pd_(item|series|size|cvfrom|cv|cvu|cvbasis)$/.test(x.k)) return "Model"; if(/^pd_(sch|bore|l\d|o\d|meth|why|gross)$/.test(x.k)) return "Screen & bore"; if(/^pd_(rat|prom|clog|alw|vl)$/.test(x.k)) return "Limits"; return "Process data"; }
+    const secOf = (x)=>{ if(def.id==="pd"){ if(/^pd_(item|series|size|cvfrom|cv|cvu|cvbasis)$/.test(x.k)) return "Model"; if(/^pd_(sch|bore|l\d|o\d|meth|why|gross)$/.test(x.k)) return "Screen & bore"; if(/^pd_(rat|prom|clog|alwd?|vl)$/.test(x.k)) return "Limits"; return "Process data"; }
       return cwWho(def, x, src)==="client" ? "Client data" : "Our design data"; };
     const SEC_SUB = { "Model":"the strainer and its Cv", "Process data":"what flows through", "Screen & bore":"the screen layers and the pipe", "Limits":"the clogged case and what is allowed", "Client data":"from the client's datasheet", "Our design data":"our data" };
     const secs = []; ev.list.forEach(x=>{ const n = secOf(x); let g = secs.find(y=>y.n===n); if(!g){ g = { n, xs:[] }; secs.push(g); } g.xs.push(x); });
