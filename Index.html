@@ -82,7 +82,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-29T15:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-30T12:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -881,7 +881,42 @@ const EMPL = new Map();   // login id → { at, p: Promise of the employee name,
     return F.apply(this, arguments); };
   nf.__el = true; ["__bs","__mc","__rc","__hw"].forEach(k=>{ nf[k] = F[k]; }); window.fetch = nf; }catch(e){} })();
 try{ document.addEventListener("click", (e)=>{ try{ const b = e.target && e.target.closest && e.target.closest("button"); if(b && /\b(refresh|reload)\b/i.test(b.textContent||"")){ EMPL.clear(); rcBust("*", true); } }catch(x){} }, true); }catch(e){}   // 2026-12-15T01:00:00Z LOAD2: masters read in the last 10 min stay
-const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+// ===================== 2026-12-30T04:00:00Z: THE PASS (step 1). =====================
+// After sign-in the server program app-pass gives this tab a pass for one hour; database and file requests carry it. It is renewed when it is used and
+// has less than 35 minutes left (no timer). No pass, a slow answer, or a pass the database refuses → the request goes the way it always did.
+const PASS = { t:"", exp:0, u:"", k:"", good:false, at:null, next:0, busy:null, from:0, why:"", miss:[] };
+const passNow = ()=> (window.__RealDate||Date).now();
+const passWho = ()=>{ try{ const s = JSON.parse(sessionStorage.getItem("flometriq_user")||"null"); return s && s.username && s.pk ? s : null; }catch(e){ return null; } };
+function passDrop(why, waitMs){ PASS.t = ""; PASS.exp = 0; PASS.good = false; PASS.at = null; PASS.why = why||""; PASS.next = passNow()+(waitMs||0); }
+function passSync(){ const s = passWho(); if(!s){ if(PASS.u){ passDrop("signed out"); PASS.u = PASS.k = ""; PASS.next = 0; } return null; }
+  if(PASS.u!==s.username || PASS.k!==s.pk){ passDrop("new sign-in"); PASS.u = s.username; PASS.k = s.pk; PASS.next = 0; PASS.busy = null; } return s; }
+function passRenew(s){ if(PASS.busy) return PASS.busy; if(passNow() < PASS.next) return Promise.resolve(); const u = s.username, k = s.pk; let sess = ""; try{ sess = sessionStorage.getItem("flo_sess_id")||""; }catch(e){}
+  const mine = ()=> PASS.u===u && PASS.k===k; const ctl = new AbortController(), tm = setTimeout(()=>ctl.abort(), 20000);
+  let job = null; job = (async()=>{ try{
+      const r = await fetch(SUPABASE_URL.replace(/\/$/,"")+"/functions/v1/app-pass", { method:"POST", headers:{ apikey:SUPABASE_KEY, "Content-Type":"application/json" }, body:JSON.stringify({ user:u, key:k, sess }), cache:"no-store", signal:ctl.signal });
+      const d = r.ok ? await r.json() : null; if(!mine()) return;
+      if(d && d.ok && d.pass){ PASS.t = d.pass; PASS.exp = passNow()+Number(d.life||3600)*1000; PASS.at = new Date().toISOString(); PASS.why = ""; PASS.next = passNow()+60e3; }
+      else { PASS.why = d ? (d.st||"no") : "server "+r.status; PASS.next = passNow()+(r.status===404 ? 60 : 10)*60e3; }
+    }catch(e){ if(mine()){ PASS.why = "not reached"; PASS.next = passNow()+2*60e3; } } finally{ clearTimeout(tm); if(PASS.busy===job) PASS.busy = null; } })();
+  PASS.busy = job; PASS.from = passNow(); return job; }
+async function passGet(){ const s = passSync(); if(!s) return ""; const left = PASS.t ? PASS.exp-passNow() : 0;
+  if(left > 35*60e3) return PASS.t; if(left > 60e3){ passRenew(s); return PASS.t; }
+  const job = passRenew(s); await Promise.race([job, new Promise(r=>setTimeout(r, Math.max(0, 3000-(passNow()-PASS.from))))]);   // never holds the screen longer than 3 seconds in all
+  return PASS.t && PASS.exp-passNow() > 10e3 ? PASS.t : ""; }
+// for a last write while the page is closing (no waiting): the pass only when the database has already accepted it
+const passBearer = ()=> "Bearer "+(passSync() && PASS.t && PASS.good && PASS.exp-passNow() > 10e3 ? PASS.t : SUPABASE_KEY);
+async function passFetch(input, init){ const url = String((input && input.url) || input || "");
+  if(!/\/(rest|storage)\/v1\//.test(url) || /\/rpc\/(pw_|app_now)/.test(url) || (typeof input==="object" && input && input.url)) return fetch(input, init);
+  let t = ""; try{ t = await passGet(); }catch(e){} if(!t) return fetch(input, init);
+  const hd = new Headers((init && init.headers)||{}); hd.set("Authorization","Bearer "+t); const r = await fetch(input, { ...(init||{}), headers:hd });
+  if(r.ok){ if(PASS.t===t) PASS.good = true; return r; }
+  if(r.status!==401 && r.status!==403) return r;
+  // the pass was refused: nothing was saved, so the same request goes once more the old way
+  const x = url.replace(/^.*\/(rest|storage)\/v1\//,"").split("?")[0].slice(0,80); let c = ""; try{ c = String((await r.clone().json()).code||""); }catch(e){}
+  if(r.status===401 && c!=="42501" && PASS.t===t) passDrop("refused", 10*60e3); if(PASS.miss.length<50) PASS.miss.push({ x, st:r.status, c }); console.warn("Pass not accepted for "+x+" ("+r.status+" "+c+"); sent the old way");
+  return fetch(input, init); }
+window.__passInfo = ()=>({ has:!!PASS.t, good:PASS.good, minutes:PASS.t ? Math.round((PASS.exp-passNow())/60e3) : 0, why:PASS.why, missed:PASS.miss.slice() });   // for a check: never shows the pass itself
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { global:{ fetch:passFetch }, realtime:{ accessToken:async()=>{ try{ const t = await passGet(); if(t && PASS.good) return t; }catch(e){} return SUPABASE_KEY; } } });
 // ===================================================================================================================
 // 2026-11-13T06:00:00Z — SAVE FEEDBACK, APP-WIDE. Every save started by a click gets a message: green "Saved", or a red
 // box saying why it failed and what to do (the entry stays on screen). A big badge shows the state of the screen:
@@ -3990,7 +4025,7 @@ async function sessLive(username){
 async function sessRegister(username){
   const now = new Date().toISOString(); const id = sessId();
   const { data: ex } = await sb.from("app_session_tbl").select("id,opened_at").eq("id",id).maybeSingle();
-  const row = { id, username, device:sessDevice(), last_seen:now, closed_at:null, closed_reason:null };
+  const row = { id, username, device:sessDevice(), last_seen:now, closed_at:null, closed_reason:null }; if(PASS.good && PASS.at && PASS.u===username) row.pass_at = PASS.at;   // 2026-12-30T04:00:00Z: this tab has a pass
   if(!ex) row.opened_at = now;
   const { error } = await sb.from("app_session_tbl").upsert(row, { onConflict:"id" });
   if(error) throw error;
@@ -4003,7 +4038,7 @@ async function sessClose(reason, id){
 function sessCloseOnUnload(){
   try{ const S = window.APP_SETTINGS||{}; if(!S.supabaseUrl || !S.supabaseKey || !window.__sessUser) return;
     fetch(S.supabaseUrl.replace(/\/$/,"")+"/rest/v1/app_session_tbl?id=eq."+encodeURIComponent(sessId()), { method:"PATCH", keepalive:true,
-      headers:{ apikey:S.supabaseKey, Authorization:"Bearer "+S.supabaseKey, "Content-Type":"application/json", Prefer:"return=minimal" },
+      headers:{ apikey:S.supabaseKey, Authorization:passBearer(), "Content-Type":"application/json", Prefer:"return=minimal" },
       body:JSON.stringify({ closed_at:new Date().toISOString(), closed_reason:"tab closed" }) }).catch(()=>{});
   }catch(e){} }
 if(!window.__sessUnloadWired){ window.__sessUnloadWired = true; window.addEventListener("pagehide", ()=>{ if(!(window.__unsavedGuard && window.__unsavedGuard.dirty)) sessCloseOnUnload(); }); }
@@ -42729,6 +42764,8 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"30 Dec 2026", summary:"Built on 2026-12-30T12:00:00Z, on top of 2026-12-30T04:00:00Z. No SQL. MAIL FROM A COLLEAGUE: a mail that a colleague sends or forwards to your own mail id now shows in ✉ Mail › My mailbox like any received mail, bold and counted until you open it, with the colleague's name and the tag From a colleague, and Reply goes to the colleague. Before, it was only in Sent outside the app. The sender still sees it as sent." },
+  { date:"30 Dec 2026", summary:"Built on 2026-12-30T04:00:00Z, on top of 2026-12-29T15:00:00Z. Sign-in works as before. In the background the app now gets a one-hour pass for the person who signed in and renews it while they work. Nothing changes on any screen." },
   { date:"29 Dec 2026", summary:"Built on 2026-12-29T15:00:00Z, on top of 2026-12-29T14:00:00Z. No SQL. (1) A login that is not linked to its employee record (a person with two logins, or never linked) is now recognised by the employee name on the login: bells, posts, rights, tasks and My HR work (#89, Ravi-Stores could not delete a GRN). (2) Report an issue is now Raise a ticket, and Issues is Tickets, so that it is not mixed up with material issue. (3) Closing a ticket needs a note: what changed and what to do now. The person who raised it gets that note on the bell, and the ticket opens from it." },
   { date:"29 Dec 2026", summary:"Built on 2026-12-29T14:00:00Z, on top of 2026-12-29T13:00:00Z. No SQL. STORES BUILD (#65): (1) Material Outward: + Old stock on every line, so material that is not in the app is issued at once and the contract consumption is counted; Heat No / MTC optional with a reason; till 31-03-2027. (2) Before old stock the app looks in the GRNs that are not in stock and the open POs: a stuck GRN with the same material stops it, with Issue from the GRN or, with a reason, from the old rack; blank GRN lines are matched first. (3) Material not in the master is issued as match awaited: a card to the Technical Head post, 3 working days, then only that is open to him; on leave it passes to the other holder with 3 fresh days. (4) What was issued from a GRN is taken off it by itself when the GRN goes into stock. (5) GRN Status Report: what is missing, with whom, days, and whether material was already issued. (6) Stock earmark: old stock can be set aside; Stores raises the PR for the shortage before the Purchase BOM." },
   { date:"29 Dec 2026", summary:"Built on 2026-12-29T13:00:00Z, on top of 2026-12-29T12:00:00Z. SQL: structure_grn_bill_date_2026-12-29.sql. STORES ISSUES #84, #82, #83, #81, #78: (1) the GRN PDF is landscape with rate, amount, other charges, net amount, GST %, GST value, total bill value, PO date, vendor bill date, Rack / Bin and the tags as a range; (2) Vendor bill date box and PO date on the GRN; (3) pieces up to 10 % MORE than billed save without a reason, stock takes the billed quantity; less than billed, or more than 10 % over, needs a reason; every such GRN sounds a siren with a blinking screen till it is opened and noted with its GRN number; (4) old-ERP POs show the bill difference as Other charges as per bill; (5) Circle and Ring Circle pieces are entered by OD (and ID) and thickness, not length x width." },
@@ -67226,7 +67263,7 @@ async function korMeetEndNow(m, how, kx){
 function korMeetEndBeacon(m, kx){
   kx = kx || KX_ORDER;
   try{ const url = String(SUPABASE_URL).replace(/\/$/,"")+"/rest/v1/"+kx.meetTbl+"?id=eq."+encodeURIComponent(m.id)+"&status=eq.open";
-    fetch(url, { method:"PATCH", keepalive:true, headers:{ apikey:SUPABASE_KEY, Authorization:"Bearer "+SUPABASE_KEY, "Content-Type":"application/json", Prefer:"return=minimal" },
+    fetch(url, { method:"PATCH", keepalive:true, headers:{ apikey:SUPABASE_KEY, Authorization:passBearer(), "Content-Type":"application/json", Prefer:"return=minimal" },
       body:JSON.stringify({ status:"pending", ended_at:new Date().toISOString(), end_how:"The screen / tab was closed" }) }); }catch(e){}
 }
 // who joined the Google Meet room (server program meet-attendance; reads the room's calls between the times)
@@ -85787,7 +85824,12 @@ async function mailUnrLoad(user){ const bx = (user && user.role==="super_admin" 
   try{ const { data, error } = await sb.from("grid_settings_tbl").select("key,val").in("key",bx.map(a=>"mail_unread:"+a)); if(error) return;
     (data||[]).forEach(r=>{ if(r.val && r.val.at){ const a = r.key.slice(12), was = MAIL.unr[a]; const seen = new Set(Object.keys(r.val.seen||{}).map(Number)); if(was && was.at===r.val.at) was.seen.forEach(i=>seen.add(i)); else if(was) was.fresh.forEach((t,i)=>{ if(Date.now()-t<60000) seen.add(i); }); MAIL.unr[a] = { at:r.val.at, ids:new Set((r.val.ids||[]).map(Number)), seen, fresh:was ? was.fresh : new Map() }; } }); }catch(e){} }
 const mailOwnBoxOf = (x, addrs)=> ((x && x.boxes)||[]).map(b=>String(b).toLowerCase()).find(b=>addrs.includes(b)) || "";
-const mailUnread = (x, box)=>{ const r = MAIL.unr[box]; if(!r) return x.status==="new" && x.direction!=="out"; return x.direction!=="out" && !r.seen.has(Number(x.id)) && (r.ids.has(Number(x.id)) || (new Date(x.created_at||x.received_at)>new Date(r.at) && x.done_by!==MAIL_OLD)); };
+// 2026-12-30T12:00:00Z FROM A COLLEAGUE: a mail another company mailbox sent to this one is kept once, as "out". For the one it was sent to it is a received mail.
+const mailAddrIn = (s, a)=> (String(s||"").toLowerCase().match(/[^\s<>"',;()]+@[^\s<>"',;()]+/g)||[]).includes(a);
+const mailMate = (x, a)=> !!(x && a && x.direction==="out" && (x.boxes||[]).some(b=>String(b).toLowerCase()===a) && !mailAddrIn(x.from_addr, a) && (mailAddrIn(x.to_addrs, a) || mailAddrIn(x.cc_addrs, a)));
+const mailGot = (x, a)=> x.direction!=="out" || mailMate(x, a);
+const mailMateMine = (x)=> mailOwnAddr().some(a=>mailMate(x, a));
+const mailUnread = (x, box)=>{ const r = MAIL.unr[box]; if(!r) return x.status==="new" && x.direction!=="out"; return mailGot(x, box) && !r.seen.has(Number(x.id)) && (r.ids.has(Number(x.id)) || (new Date(x.created_at||x.received_at)>new Date(r.at) && x.done_by!==MAIL_OLD)); };
 const mailBold = (x)=>{ if(!mailOwnOnly(x)) return x.status==="new"; const b = mailOwnBoxOf(x, mailOwnAddr()) || String((x.boxes||[])[0]||"").toLowerCase(); return MAIL.unr[b] ? mailUnread(x, b) : x.status==="new"; };
 async function mailUnrPull(user){ const mine = mailOwnOf(user).filter(b=>b.active!==false).map(b=>String(b.address).toLowerCase()); if(!mine.length || !MAIL.cfg.started) return;
   const old = {}; mine.forEach(a=>{ old[a] = (MAIL.unr[a]||{}).at||""; }); let asked = 0; for(const a of mine){ try{ const r = await sb.rpc("mail_unread_ask",{ p_box:a }); if(!r.error && r.data && r.data.asked) asked++; }catch(e){} }
@@ -85797,8 +85839,8 @@ async function mailMarkRead(user, list){ const mine = mailOwnOf(user).filter(b=>
   const ks = Object.keys(by); if(!ks.length) return; ks.forEach(a=>by[a].forEach(i=>{ MAIL.unr[a].seen.add(i); MAIL.unr[a].fresh.set(i, Date.now()); })); mailBump();
   for(const a of ks){ try{ await sb.rpc("mail_own_read",{ p_box:a, p_mids:by[a] }); }catch(e){} } }
 async function mailOwnUnreadN(user){ let n = 0; for(const b of mailOwnOf(user).filter(b=>b.active!==false)){ const a = String(b.address).toLowerCase(), r = MAIL.unr[a]; if(!r) continue; const ids = Array.from(r.ids).filter(i=>!r.seen.has(i));
-    const add = (d)=>{ n += (d||[]).filter(x=>x.direction!=="out" && !r.seen.has(Number(x.id))).length; };
-    const base = ()=>{ let q = sb.from("mail_tbl").select("id,direction").overlaps("boxes",[a]).eq("route_posts","{}"); if(mailHandLim(b)) q = q.gte("received_at",mailHandLim(b)); return q; }; const at = new Date(r.at).toISOString();
+    const add = (d)=>{ n += (d||[]).filter(x=>mailGot(x, a) && !r.seen.has(Number(x.id))).length; };
+    const base = ()=>{ let q = sb.from("mail_tbl").select("id,direction,boxes,from_addr,to_addrs,cc_addrs").overlaps("boxes",[a]).eq("route_posts","{}"); if(mailHandLim(b)) q = q.gte("received_at",mailHandLim(b)); return q; }; const at = new Date(r.at).toISOString();
     for(let i=0;i<ids.length;i+=300) add((await base().in("id",ids.slice(i,i+300)).lte("created_at",at)).data);
     add((await base().gt("created_at",at).or('done_by.is.null,done_by.neq."'+MAIL_OLD+'"').limit(500)).data); } return n; }
 async function mailCount(user){
@@ -87174,7 +87216,7 @@ function mail3ReplyOpts(user, m, mode, thread){
   if(mode==="forward") return { user, box, to:"", subject:/^fwd?:/i.test(m.subject||"") ? m.subject : "Fwd: "+(m.subject||""), replyTo:m.id, mode, contract:m.contract_number||m.quote_number||null,
     body:"\n\n---------- Forwarded message ---------\nFrom: "+(m.from_name||"")+" <"+(m.from_addr||"")+">\nDate: "+fmtDMYTime(m.received_at)+"\nSubject: "+(m.subject||"")+"\nTo: "+(m.to_addrs||"")+"\n\n"+String(m.body_text||m.snippet||"").slice(0,30000),
     attachments:(()=>{ const gb = Object.keys(m.gmail_ids||{})[0]; const gid = gb ? m.gmail_ids[gb] : null; return gid ? (m.attachments||[]).filter(a=>a && a.name).map(a=>({ name:a.name, mime:a.mime||"", size:Number(a.size)||0, gmail:{ box:gb, gid } })) : []; })() };   // 2026-12-20T13:00:00Z: the real files, from Gmail
-  const to = m.direction==="out" ? (m.to_addrs||"") : (m.from_addr||"");
+  const to = m.direction==="out" && !mailMateMine(m) ? (m.to_addrs||"") : (m.from_addr||"");
   const cc = mode==="reply_all" ? [...others(m.to_addrs), ...others(m.cc_addrs)].concat(keep).filter(a=>a.toLowerCase()!==String(to).toLowerCase()).join(", ") : keep.filter(a=>a!==String(to).toLowerCase()).join(", ");
   return { user, box, to, cc, subject:re(m.subject), body:quote, replyTo:m.id, mode, contract:m.contract_number||m.quote_number||null }; }
 
@@ -87460,7 +87502,7 @@ function MailScreen({ user }){
       setRows((d||[]).filter(m=>mailVisible(m, p, a, mine)).concat(Array.from(oldRef.current.values()).filter(x=>!got.has(Number(x.id)))).map(m=>{ const b = MAIL_BODY.get(Number(m.id)); return b ? { ...m, ...b } : m; })); }
     catch(e){ setRows([]); setErr(mailMissing(e) ? "The mail tables are not there yet. A Super Admin runs "+MAIL_SQL+" (both companies), then presses ↻ Refresh." : "Could not read the mail: "+(e.message||e)); } };
   const [ownMore,setOwnMore] = useState({}); const [ownBusy,setOwnBusy] = useState("");   // 2026-12-27T23:00:00Z: My mailbox also shows the old mail of that mailbox, 300 at a time
-  const ownOld = async(addr, before)=>{ setOwnBusy(addr); try{ let q0 = sb.from("mail_tbl").select(MAIL_LIST_COLS).eq("done_by",MAIL_OLD).eq("status","done").contains("boxes",[addr]).or("direction.is.null,direction.neq.out"); if(before) q0 = q0.lt("received_at",before);
+  const ownOld = async(addr, before)=>{ setOwnBusy(addr); try{ let q0 = sb.from("mail_tbl").select(MAIL_LIST_COLS).eq("done_by",MAIL_OLD).eq("status","done").contains("boxes",[addr]).or("direction.is.null,direction.neq.out,and(from_addr.not.ilike.\"*"+addr+"*\",or(to_addrs.ilike.\"*"+addr+"*\",cc_addrs.ilike.\"*"+addr+"*\"))"); if(before) q0 = q0.lt("received_at",before);
       const { data, error } = await q0.order("received_at",{ ascending:false }).limit(300); if(error) throw error; addOld(data); setOwnMore(o=>({ ...o, [addr]:(data||[]).length>=300 ? data[data.length-1].received_at : "end" })); }catch(e){ setErr("Could not read the older mail: "+(e.message||e)+". Press ↻ Refresh."); } setOwnBusy(""); };
   const unrSig = (all ? (MAIL.boxes||[]).filter(mailIsOwn).map(b=>String(b.address).toLowerCase()) : mailOwnAddr()).map(a=>a+((MAIL.unr[a]||{}).at||"")).join("|");
   useEffect(()=>{ if(rows===null) return; const have = new Set(rows.map(x=>Number(x.id))); const want = new Set(); unrSig.split("|").forEach(k=>{ const a = Object.keys(MAIL.unr).find(z=>k.startsWith(z)); if(a) MAIL.unr[a].ids.forEach(i=>{ if(!have.has(i) && !MAIL.unr[a].seen.has(i)) want.add(i); }); });   // 2026-12-27T23:30:00Z: unread older mail is counted at once
@@ -87507,7 +87549,7 @@ function MailScreen({ user }){
   const unseenIds = new Set((MAIL.unseen||[]).map(u=>Number(u.mail_id)));
   // 2026-12-27T23:00:00Z: the own mailbox comes first and holds everything received in it, read and unread, as in Gmail
   const ownLists = (mineOnly)=> (MAIL.boxes||[]).filter(b=>mailIsOwn(b) && b.active!==false).map(b=>({ b, a:String(b.address).toLowerCase() })).filter(({ a })=> mineOnly ? mailOwnAddr().includes(a) : all && !mailOwnAddr().includes(a))
-    .map(({ b, a })=>{ const inBox = x=>!x._out && x.direction!=="out" && (x.boxes||[]).some(y=>String(y).toLowerCase()===a); return ["own:"+b.address, "📮 "+(!mineOnly ? a.split("@")[0]+"@" : mailHanded(b) ? a.split("@")[0]+"@ (handed to you)" : "My mailbox"), inBox, x=>inBox(x) && mailUnread(x, a), a]; });
+    .map(({ b, a })=>{ const inBox = x=>!x._out && mailGot(x, a) && (x.boxes||[]).some(y=>String(y).toLowerCase()===a); return ["own:"+b.address, "📮 "+(!mineOnly ? a.split("@")[0]+"@" : mailHanded(b) ? a.split("@")[0]+"@ (handed to you)" : "My mailbox"), inBox, x=>inBox(x) && mailUnread(x, a), a]; });
   const LISTS = [
     ["unseen","👁 Not seen by me", x=>unseenIds.has(Number(x.id))],
     ...ownLists(true),
@@ -87592,7 +87634,7 @@ function MailScreen({ user }){
     setPick2(null); mailBump(); return null; }, "Posted — each person gets the live alert and a red card until they see it.");
   // ---- layout ----
   const chip = (t,c)=> h("span",{style:{display:"inline-block",fontSize:10.5,padding:"0 6px",borderRadius:4,border:"1px solid "+(c||"#bbb"),color:c||"#555",background:"#fafafa",marginRight:4,whiteSpace:"nowrap",lineHeight:"16px"}},t);
-  const kindChip = (x)=> chip((MAIL_KIND[x.kind]||{l:x.kind}).l,(MAIL_KIND[x.kind]||{}).c);
+  const kindChip = (x)=> mailMateMine(x) || mailMate(x, ownBox) ? chip("👤 From a colleague","#1f4e8c") : chip((MAIL_KIND[x.kind]||{l:x.kind}).l,(MAIL_KIND[x.kind]||{}).c);
   const tags = (x)=> [kindChip(x), x.contract_number?h(React.Fragment,{key:"c"},chip(x.contract_number,"#0f6e56")):null, x.quote_number?h(React.Fragment,{key:"q"},chip(x.quote_number,"#5b3fa3")):null,
     x.is_test?h(React.Fragment,{key:"t"},chip("TEST","#8a6100")):null, (x.status==="not_for_action" && mailFiltered(x))?h(React.Fragment,{key:"j"},chip(x.done_by==="Noise filter"?"🗂 noise":"🗑 junk filter","#7a7a7a")):null, (x.status==="new" && x.kind==="unmatched")?h(React.Fragment,{key:"ud"},mailUndChip(x, chip)):null, unseenIds.has(Number(x.id))?h(React.Fragment,{key:"u"},chip("not seen by you","#c0392b")):null];
   const thread = m ? rows.filter(x=> x.id===m.id || (m.thread_key && x.thread_key===m.thread_key)).sort((a,b)=>String(a.received_at).localeCompare(String(b.received_at))) : [];
@@ -87634,7 +87676,7 @@ function MailScreen({ user }){
           h("div",{key:x.id,"data-testid":"mail-row",onClick:()=>pick(x),
             style:{display:"flex",gap:10,padding:"0 16px 0 12px",height:42,borderBottom:"1px solid #f2f2f2",cursor:"pointer",alignItems:"center",fontSize:14,background:bold(x)?"#fff":x.is_test?"#fbf9f0":"#f2f6fc",fontWeight:bold(x)?700:400}},
             h("span",{style:{color:"#bbb",width:18}},"☆"),
-            h("span",{style:{width:200,flex:"none",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}, x.direction==="out" ? "To: "+String(x.to_addrs||"").split(",")[0] : (x.from_name||x.from_addr)),
+            h("span",{style:{width:200,flex:"none",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}, x.direction==="out" && !mailMateMine(x) && !mailMate(x, ownBox) ? "To: "+String(x.to_addrs||"").split(",")[0] : (x.from_name||x.from_addr)),
             h("span",{style:{flex:1,minWidth:0,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}, h("span",{style:{marginRight:6}},tags(x)), x.subject||"(no subject)", h("span",{style:{fontWeight:400,color:"#5e5e5e"}}," — "+String(x.snippet||"").slice(0,140))),
             h("span",{style:{fontSize:12,whiteSpace:"nowrap",width:90,textAlign:"right"}}, ((x.attachments||[]).length?"📎 ":"")+mailShortTime(x.received_at)))),
         ownBox ? h("div",{style:{padding:12,textAlign:"center",fontSize:12.5,color:colors.muted}}, ownBusy===ownBox ? "Reading older mail…" : ownMore[ownBox] && ownMore[ownBox]!=="end" ? h("button",{key:ownMore[ownBox],"data-testid":"mail-own-more",onClick:()=>ownOld(ownBox, ownMore[ownBox]),style:btnSmall},"Show older mail") : null) : null),
