@@ -82,7 +82,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2027-01-02T04:00:00Z";
+  var APP_BUILD_VERSION = "2027-01-02T09:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4190,7 +4190,7 @@ function SessionGateScreen({ user, G, onSignOut }){
   if(S.st==="closed") return box([
     h("div",{key:"t",style:{fontWeight:700,fontSize:16,marginBottom:6}},"This tab was closed"),
     h("div",{key:"s","data-testid":"sess-closed",style:{fontSize:13,color:colors.muted,marginBottom:14,lineHeight:1.5}},"Reason: "+(S.reason||"closed")+". Each login can have the app open in "+SESS_MAX+" places at most."),
-    h("div",{key:"b",style:{display:"flex",gap:8}}, h("button",{onClick:G.check,style:btnPrimary},"Open here again"), h("button",{onClick:onSignOut,style:btnSecondary},"Sign out"))]);
+    h("div",{key:"b",style:{display:"flex",gap:8}}, h("button",{"data-testid":"sess-again",onClick:()=>{ if(/^https?:/.test(location.protocol)) appHardReload(); else G.check(); },style:btnPrimary},"Open here again"), h("button",{onClick:onSignOut,style:btnSecondary},"Sign out"))]);
   return null;
 }
 // The bars shown over the app: closed-elsewhere with unsaved work, and the idle / night sign-out warning
@@ -31698,7 +31698,7 @@ async function poGreenCards(ct, by){
     if(error) return out;
     for(const po of (data||[]).filter(p=>poCnsOf(p.contract_ref).includes(String(ct)) && !/cancel/i.test(p.stage||""))){
       const still = await poUnreleasedCns(po.contract_ref); if(still===null || still.length) continue;   // another contract on the PO still waits
-      await loadPostPeople(); const to = po.owner_name ? [po.owner_name] : postHolders("purchase_manager");
+      await loadPostPeople(); const ownNow = await poOwnerNow(po.owner_name); const to = ownNow ? [ownNow] : postHolders("purchase_manager");
       for(const n of to){ const { data:ex } = await sb.from("task_tbl").select("id").eq("ref",po.po_no).eq("assignee",n).contains("labels",["GREEN"]).neq("status","done").limit(1); if(ex && ex.length) continue;
         let dept = null; try{ const { data:e } = await sb.from("employee_tbl").select("department").eq("employee_name",n).limit(1).maybeSingle(); dept = (e && e.department)||null; }catch(x){}
         const row = { title:"Give the green signal — "+po.po_no+" · "+(po.vendor_name||"vendor")+" ("+ct+")", assignee:n, department:dept, labels:["Purchase","GREEN"], links:[], ref:po.po_no, created_by:"App", status:"open", checklists:[], due_date:toISODate(new Date()),
@@ -32372,6 +32372,18 @@ function remapEstimateIds(lineRows, oldEst, newEst){
   return (lineRows||[]).map(l=>{ const sl = String(l.item_sl_no ?? oldSl.get(l.estimate_id) ?? ""); const nid = bySl.get(sl); return nid ? { ...l, estimate_id:nid } : l; });
 }
 // 185d: the same, shaped like a single read ({ data, error }) so it drops into Promise.all / destructuring
+// 2027-01-02T09:00:00Z ONE CARD, ONE ROW. The boards read ~12,600 cards in pages sorted by due date. A card added or re-dated between two pages moved the
+// others along, so the same card came twice (or was missed). Two rows with one id also made the List view leave copies behind on the next list
+// (31 Dec: three unassigned enquiries seen on everybody's list). Now: read by id, each page starts after the last id, then sorted; and one id is kept once.
+function uniqById(rows){ if(!Array.isArray(rows)) return rows; const at = new Map(), out = []; let twice = false;
+  rows.forEach(r=>{ const k = r && r.id!=null ? String(r.id) : null; if(k===null){ out.push(r); return; } if(at.has(k)){ twice = true; out[at.get(k)] = r; } else { at.set(k, out.length); out.push(r); } });
+  return twice ? out : rows; }
+async function taskBoardRead(){ const size = 1000; let all = [], last = 0, error = null;
+  while(true){ const r = await sb.from("task_tbl").select("*").gt("id",last).order("id",{ascending:true}).limit(size);
+    if(r.error){ error = r.error; break; }
+    const d = r.data||[]; all = all.concat(d); if(d.length < size) break; last = d[d.length-1].id; }
+  const k = (t)=> t.due_date ? String(t.due_date) : "9999";   // no due date last, as before
+  return { data: uniqById(all).sort((x,y)=>{ const a = k(x), c = k(y); return a<c ? -1 : a>c ? 1 : (Number(x.id)||0)-(Number(y.id)||0); }), error }; }
 async function pagedRead(build){ try{ return { data: await fetchPaged(build), error: null }; }catch(e){ return { data: [], error: e }; } }
 // 2026-10-21T13:00 — HSN sheet for Accounts: Items + raw-material Shapes, HSN left blank to fill.
 async function hsnSheetDownload(btn){
@@ -32446,7 +32458,7 @@ async function fetchPaged(build, pageSize){
       if(!data || data.length < size) break;
       from += size;
     }
-    return { rows:all, ok }; })();
+    return { rows: t==="task_tbl" ? uniqById(all) : all, ok }; })();
   if(!keep) return (await run).rows;
   RC_INF.set(key, run);
   try{ const r = await run; const b = Math.max(RC_BUST.get(t)||0, RC_BUST.get("*")||0);
@@ -42908,6 +42920,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"02 Jan 2027", summary:"Built on 2027-01-02T09:00:00Z, on top of 2027-01-02T04:00:00Z. The build works without SQL; two SQL files go with it (Flometriq): data_card_names_2027-01-02.sql and structure_last_super_admin_2027-01-02.sql. TASK BOARDS: a card is shown only once. Some computers had loaded the same unassigned card twice and the List view then left copies on other people\u2019s lists, as if it was assigned to them; nothing was assigned. The boards now read every card once, and none is missed when cards are added while the board is loading. OLD NAMES ON POs: a card for the purchase owner (MTC awaited, heat mismatch, send the PO, PO lines, green signal) goes to the employee of today when the PO carries an old spelling, and to the Purchase Manager post when that person has left. TAB CLOSED SCREEN: Open here again loads the app fresh, with the newest version." },
   { date:"02 Jan 2027", summary:"Built on 2027-01-02T04:00:00Z, on top of 2027-01-01T16:00:00Z. SQL for the mail cards (Flometriq): structure_mail_heads_2027-01-02.sql; the build works without it. TICKETS: (#80) Chase letters: Mark as sent and Don't send are free again as soon as another letter is picked. (#90) Writing a mail: the Send button always shows; the text and the attached files scroll above it. (#91) When a mail or any mail of its conversation is on a contract or a quote, the number, the customer and the contact show on the mail card, in the Mail list and in the list of mail to read. (#85) Casting weights and casting rate changes go to the Managing Director post only. (#77) Setup: retired shapes, specs and grades are marked Retired, with Hide retired and, for the Technical Head and Super Admins, Bring back; the Material rates form says when a typed grade is retired." },
   { date:"01 Jan 2027", summary:"Built on 2027-01-01T16:00:00Z, on top of 2027-01-01T12:00:00Z. THE LOCK: this version works with the private lock in the database (lock_private_2027-01-01.sql), and also without it. With the lock on, passwords are read by Super Admins only; salary, bank, Aadhaar, PAN, UAN and ESI details by HR, Accounts, the Finance Director and Super Admins, and each person sees their own; visit places by the Sales Head, Super Admins and the person. Nothing changes on the screens. Logins and roles are changed by a Super Admin only, and the HR, Accounts, Finance Director and Sales Head posts are given by HR or a Super Admin only." },
   { date:"1 Jan 2027", summary:"Built on 2027-01-01T12:00:00Z, on top of 2027-01-01T10:00:00Z. No SQL. MAIL: Reply, Reply all and Forward no longer put > in front of each line. The old mail goes as it came, with its tables, below your signature; the writing box has only your text; Show, Remove and Put it back are beside the old mail. A draft keeps its attached files when it is opened again. PHONE, Review meeting: choose the group first (Picked, Late, Due in 7 days); orders not reviewed in the last 7 days come first." },
@@ -78210,9 +78223,9 @@ function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose
         const r = await sb.from("acc_voucher_po_link_tbl").select("po_sl,voucher_no").eq("po_no",po.po_no); const billed = new Set(((r && !r.error && r.data)||[]).map(x=>x.po_sl));
         const ch = lines.filter(l=>billed.has(l.sl) && old.some(o=>o.sl===l.sl && Number(o.rate)!==Number(l.rate)));
         if(ch.length){ await loadPostPeople(true); await notifyPeople(postHolders("accounts"), po.po_no+" Amd "+po.rev+" changes the rate of billed line"+(ch.length>1?"s ":" ")+ch.map(l=>l.sl).join(", ")+". Check the purchase bill against the PO (Accounts → Bills ↔ POs).", "warn"); } }catch(e){} }
-      await stepOpen({ module:"purchase", doc_type:po.po_kind, doc_ref:po.po_no, step:"sent", owner:po.owner_name||null, manager_post:"purchase_manager", link_tab:"po_register",
+      await stepOpen({ module:"purchase", doc_type:po.po_kind, doc_ref:po.po_no, step:"sent", owner:po.owner_name ? await poOwnerOrHead(po.owner_name) : null, manager_post:"purchase_manager", link_tab:"po_register",
         title:"Send "+po.po_no+purAmd(po)+" to "+po.vendor_name, cardText:"Generate the PDF of "+po.po_no+", send it to "+po.vendor_name+", then press Mark as sent", cardNote:"Approved "+fmtDMY(now)+". Stale after "+STALE_DAYS+" days: no PDFs for the owner until it is sent or closed." }, who.name);
-      await notifyPeople([po.owner_name], purKindLabel(po.po_kind)+" "+po.po_no+" is approved. Generate the PDF, send it to "+po.vendor_name+" and press Mark as sent within "+STALE_DAYS+" days.", "info",
+      await notifyPeople([await poOwnerOrHead(po.owner_name)], purKindLabel(po.po_kind)+" "+po.po_no+" is approved. Generate the PDF, send it to "+po.vendor_name+" and press Mark as sent within "+STALE_DAYS+" days.", "info",
         { kind:"open", open:{ po:po.po_no }, help:{ btn:"Open the PO", what:"Send "+po.po_no+" to "+po.vendor_name, do:["Open the PO and press PDF.","Send it to the vendor.","Press Mark as sent — within "+STALE_DAYS+" days."] } });
       setMsg("Approved. "+(po.owner_name||"The owner")+" has a card to send it; it goes stale in "+STALE_DAYS+" days."+(patch.wo_hold ? " It goes to the vendor ON HOLD (W/O of "+patch.wo_hold_cn+" not released) — the PDF says so." : ""));
     }
@@ -79375,7 +79388,7 @@ async function mtcSuspenseItems(lots){
 async function grnEmpDept(n){ try{ const { data } = await sb.from("employee_tbl").select("department").eq("employee_name",n).limit(1).maybeSingle(); return (data && data.department) || null; }catch(e){ return null; } }
 // a typed PO line (no masters): a card to the purchase owner to fill it
 async function grnAskPoFill(po, pl, grn, by, post){   // 2026-12-23T03:00:00Z: post = "technical_head" → "Ask Technical Head" (grade not known)
-  await loadPostPeople(); const who = post ? (postHolders(post)[0] || (await superAdminNames().catch(()=>[]))[0]) : ((po && po.owner_name) || postHolders("purchase_manager")[0]);
+  await loadPostPeople(); const who = post ? (postHolders(post)[0] || (await superAdminNames().catch(()=>[]))[0]) : ((await poOwnerNow(po && po.owner_name)) || postHolders("purchase_manager")[0]);
   if(!who) throw new Error(post ? "The "+postLabel(post)+" post is empty and no Super Admin was found." : "The PO has no purchase owner and the "+postLabel("purchase_manager")+" post is empty.");
   const ref = "POFILL:"+(po?po.po_no:"")+":"+(pl.sl||pl.id);
   const { data: ex } = await sb.from("task_tbl").select("id").eq("ref",ref).neq("status","done").limit(1);
@@ -79392,9 +79405,21 @@ async function mtcQcOwners(cns){ const out = {}; cns = Array.from(new Set((cns||
   for(let i=0;i<cns.length;i+=150){ try{ const { data } = await sb.from("contract_owner_tbl").select("contract_number,qc_owner").in("contract_number",cns.slice(i,i+150)); (data||[]).forEach(o=>{ if(o.qc_owner) out[String(o.contract_number)] = o.qc_owner; }); }catch(e){} }
   return out; }
 // MTC awaited → one card each for the purchase owner, the QC owner of the contract, the Purchase Manager post and the QC Manager post (MTC awaited list)
+// 2027-01-02T09:00:00Z: old POs carry old spellings ("Nevil Edwin. D", "Veenai Vimal K") or people who have left ("Arun Kumar.V"). A card for the purchase
+// owner goes to the employee of today: same name, or the same full words in the name; "" when nobody matches (then the Purchase Manager post has it).
+let PO_OWN = null;
+const poNameWords = (n)=> Array.from(new Set(String(n||"").toLowerCase().replace(/[^a-z ]+/g," ").split(/\s+/).filter(w=>w.length>1))).sort().join(" ");
+async function poOwnerNow(n){ const raw = String(n||"").trim(); if(!raw) return "";
+  if(!PO_OWN || Date.now()-PO_OWN.at > 600000){ const { data, error } = await sb.from("employee_tbl").select("employee_name,status"); if(error || !(data||[]).length) return raw;
+    try{ await loadNameAliases(); }catch(e){} PO_OWN = { at:Date.now(), live:data.filter(x=>x.employee_name && !/inactive|left|relieved|resigned/i.test(x.status||"")).map(x=>x.employee_name) }; }
+  const L = PO_OWN.live, same = L.find(x=>nameKey(x)===nameKey(raw)); if(same) return same;
+  const al = L.filter(x=>sameName(x, raw)); if(al.length===1) return al[0];
+  const w = poNameWords(raw); if(w.split(" ").length<2) return "";
+  const c = L.filter(x=>poNameWords(x)===w); return c.length===1 ? c[0] : ""; }
+async function poOwnerOrHead(n){ await loadPostPeople(); return (await poOwnerNow(n)) || postHolders("purchase_manager")[0] || String(n||"").trim(); }
 async function mtcCardsMake({ grn, line, po, by, qcMap }){
   await loadPostPeople();
-  const owner = (po && po.owner_name) || "";
+  const owner = await poOwnerNow(po && po.owner_name);
   const cts = mtcCts(po && po.contract_ref); const qm = qcMap || await mtcQcOwners(cts);
   const qcOwn = Array.from(new Set(cts.map(c=>qm[c]).filter(Boolean)));
   const people = Array.from(new Set([owner, ...qcOwn, ...postHolders("purchase_manager"), ...postHolders("qc")].filter(Boolean)));
@@ -79425,10 +79450,10 @@ async function mtcQcSync(rows, hd, pos, by, force){
   let made = 0;
   try{ await loadPostPeople(); }catch(e){}
   for(const x of aw){ const po = P(x); if(!po) continue; const cts = mtcCts(po.contract_ref); const want = cts.map(c=>qm[c]).filter(Boolean);
-    const have = (open[String(x.id)]||[]);
+    const have = (open[String(x.id)]||[]); const ownNow = await poOwnerNow(po.owner_name);
     if(want.some(n=>!have.some(t=>t.assignee===n))){ try{ await mtcCardsMake({ grn:hd[x.grn_no], line:x, po, by, qcMap:qm }); made++; }catch(e){} }
     // a card held by someone who is no longer the QC owner, nor the purchase owner, nor in the two posts → close it
-    for(const t of have){ const n = t.assignee; if(!n || want.includes(n) || n===po.owner_name || postHas("purchase_manager", n) || postHas("qc", n)) continue;
+    for(const t of have){ const n = t.assignee; if(!n || want.includes(n) || n===po.owner_name || n===ownNow || postHas("purchase_manager", n) || postHas("qc", n)) continue;
       try{ await sb.from("task_tbl").update({ status:"done" }).eq("id",t.id); await taskLog(t.id, by||"App", "Closed — no longer the QC owner of contract "+cts.join(", ")); }catch(e){} }
   }
   return made;
@@ -89491,7 +89516,7 @@ async function grnLinesGate(grn, lines){
   return out.length ? "This GRN can't be cleared yet. What each line still needs:\n\n"+out.map(x=>"• Line "+x.n+" ("+String(x.what).slice(0,60)+"): "+x.needs.join("; ")).join("\n")+"\n\nPress Edit on each of these lines, fill what is missing, press Save item. The list on the GRN screen shows the same." : ""; }
 // the certificate's heat number differs from the one Stores keyed in at the GRN: the QC Manager post and the purchase owner are told; nothing is saved
 async function mtcHeatMismatch({ grn, line, po, keyed, onTc, mtcNo, by }){
-  await loadPostPeople(); const owner = (po && po.owner_name) || "";
+  await loadPostPeople(); const owner = po && po.owner_name ? await poOwnerOrHead(po.owner_name) : "";
   const people = Array.from(new Set([owner, ...postHolders("qc")].filter(Boolean)));
   const what = [line.shape, line.spec, line.grade].filter(Boolean).join(" · ") || line.description || "";
   for(const n of people){
@@ -92111,9 +92136,10 @@ async function poIncSweep(by){
     if(!live.length) return;
     const nos = live.map(p=>p.po_no); let its = [];
     for(let i=0;i<nos.length;i+=150){ const r = await sbBg("po_register_items").select("po_no,sl,shape,spec,grade,description,line_kind,source,count_uom,uom").in("po_no",nos.slice(i,i+150)); if(!r.error) its = its.concat(r.data||[]); }   // 2026-11-30T04:00:00Z: unit + description/spec
-    const byPo = new Map(live.map(p=>[p.po_no,p])); const own = new Map();
+    const byPo = new Map(live.map(p=>[p.po_no,p])); const own = new Map(); const nowOf = {};
+    for(const o of new Set(live.map(p=>p.owner_name || p.created_by || ""))) if(o) nowOf[o] = await poOwnerOrHead(o);   // 2027-01-02T09:00:00Z
     its.forEach(l=>{ const p = byPo.get(l.po_no); if(!p) return; const m = poLineMissing({ ...l, line_kind:l.line_kind||"item" }, C, p.po_kind); if(!m.length) return;
-      const o = p.owner_name || p.created_by || ""; if(!o) return; (own.get(o) || own.set(o,[]).get(o)).push({ p, l, m }); });
+      const o = nowOf[p.owner_name || p.created_by || ""] || ""; if(!o) return; (own.get(o) || own.set(o,[]).get(o)).push({ p, l, m }); });
     const today = toISODate(new Date());
     const { data: cards } = await sbBg("task_tbl").select("*").like("ref","POINC:%").neq("status","done");
     for(const c of (cards||[])){ const o = String(c.ref).slice(6); if(!own.has(o)) await sbBg("task_tbl").update({ status:"done", moved_by:"App", moved_at:new Date().toISOString(), moved_what:"No PO lines left to complete" }).eq("id",c.id); }   // 2026-11-30T04:30:00Z
@@ -97867,7 +97893,8 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
   const [who,setWho] = useNavState("tb_who","");
   const [dept,setDept] = useNavState("tb_dept","");
   const [cameFromAssign,setCameFromAssign] = useState(false);
-  const [tasks,setTasks] = useState([]);
+  const [tasks,setTasksRaw] = useState([]);
+  const setTasks = useCallback(v=>setTasksRaw(ts=>uniqById(typeof v==="function" ? v(ts) : v)),[]);   // 2027-01-02T09:00:00Z: one card, one row
   const [labels,setLabels] = useState([]);
   const [approvers,setApprovers] = useState([]);
   const [loading,setLoading] = useState(true);
@@ -97961,7 +97988,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
     if(first) await docTaskBoardSync();   // 130: document cards brought up to date every time the board opens (chase letters once a day)
     const [{data:e},{data:t,error:tErr},{data:l},{data:a},name] = await Promise.all([
       sb.from("employee_tbl").select("*").order("employee_name"),   // 123: * so second_department comes too
-      pagedRead(()=>sb.from("task_tbl").select("*").order("due_date",{ascending:true})),   // 185d: was capped at 1,000 rows by the server
+      taskBoardRead(),   // 185d: was capped at 1,000 rows by the server
       sb.from("task_label_tbl").select("*").order("label"),
       sb.from("task_approver_tbl").select("*"),
       taskMyEmployeeName(user),
@@ -97969,7 +97996,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
     if(tErr) setErr("Tasks could not be read: "+tErr.message+" — has the Task Manager structure SQL been run?");
     const live = (e||[]).filter(x=>x.employee_name && x.employee_name!=="Unassigned" && !/inactive|left|relieved|resigned/i.test(x.status||""));
     let tl = t||[];
-    try{ if(first && await taskRepeatRun(tl, toISODate(new Date()))){ const { data:t3 } = await pagedRead(()=>sb.from("task_tbl").select("*").order("due_date",{ascending:true})); tl = t3||tl; } }catch(ex){ console.warn("Repeating cards", ex); }   // 178
+    try{ if(first && !tErr && await taskRepeatRun(tl, toISODate(new Date()))){ const { data:t3 } = await taskBoardRead(); tl = t3||tl; } }catch(ex){ console.warn("Repeating cards", ex); }   // 178
     try{ const cm = await fetchAll("task_comment_tbl","task_id"); const cc = {}; (cm||[]).forEach(r=>{ cc[r.task_id]=(cc[r.task_id]||0)+1; }); setComments(cc); }catch(ex){}   // 178
     { const ir = await cardInsLoad(); setInsReady(ir!==null); setInsRows(ir||[]); }   // 2026-12-27T04:00:00Z
     // 123: enquiry cards — read their enquiries; any whose quote has left Draft is completed now
@@ -97988,7 +98015,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
         const sent = est.find(r=>r.reference_number===e.linked_reference_number && r.quote_status && r.quote_status!=="Draft");
         if(sent && (enqIsOpen(e) || (tk && tk.status!=="done"))) fixed += await enquiryOfferSent(e.linked_reference_number, sent.status_changed_by||"App", sent.status_changed_at);
       }
-      if(fixed){ const { data:t2 } = await pagedRead(()=>sb.from("task_tbl").select("*").order("due_date",{ascending:true})); tl = t2||tl; enqRows = await readEnq(tl); }
+      if(fixed){ const { data:t2 } = await taskBoardRead(); tl = t2||tl; enqRows = await readEnq(tl); }
       const m = {}; enqRows.forEach(x=>{ m[x.id]=x; }); setEnqMap(m);
     }catch(ex){ console.error("Enquiry cards not read", ex); }
     try{ await ctClientLoad(); }catch(ex){}   // 178
